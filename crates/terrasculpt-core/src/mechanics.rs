@@ -300,35 +300,16 @@ pub fn resolve_overhang_collapse<H: MechanicsHook + ?Sized>(
     let dist_map =
         propagate_support_distances(&intervals_map, dist_map, queue, config.max_cohesion_span);
 
-    // Collect unsupported intervals inside the target chunks.
     let cell = world.cell_size();
     let cell_area = cell * cell;
-    let mut to_collapse: Vec<(i32, i32, Interval)> = Vec::new();
-
-    for &(cx, cz) in &columns {
-        let (chunk_coord, _, _) = TerrainWorld::column_to_chunk(cx, cz);
-        if !target_set.contains(&chunk_coord) {
-            continue;
-        }
-        let Some(ivs) = intervals_map.get(&(cx, cz)) else {
-            continue;
-        };
-        for (idx, &iv) in ivs.iter().enumerate() {
-            let key = NodeKey { cx, cz, idx };
-            let support_dist = dist_map.get(&key).copied().unwrap_or(usize::MAX);
-            if support_dist == 0 {
-                continue;
-            }
-            let cohesion = world
-                .materials()
-                .get(iv.material)
-                .map_or(0.0, |m| m.cohesion);
-            let max_span = max_supported_span(cohesion, config.max_cohesion_span);
-            if support_dist > max_span {
-                to_collapse.push((cx, cz, iv));
-            }
-        }
-    }
+    let to_collapse = collect_unsupported_intervals(
+        world,
+        &columns,
+        &target_set,
+        &intervals_map,
+        &dist_map,
+        config.max_cohesion_span,
+    );
 
     let mut collapsed_intervals = 0usize;
     let mut collapsed_volume = 0.0_f32;
@@ -367,6 +348,55 @@ pub fn resolve_overhang_collapse<H: MechanicsHook + ?Sized>(
     }
 
     (collapsed_intervals, collapsed_volume)
+}
+
+/// Identifies intervals in `target_set` that exceed their material's cohesion
+/// reach without resting on a stable lower interval in the same column.
+fn collect_unsupported_intervals(
+    world: &TerrainWorld,
+    columns: &[(i32, i32)],
+    target_set: &HashSet<ChunkCoord>,
+    intervals_map: &HashMap<(i32, i32), Vec<Interval>>,
+    dist_map: &HashMap<NodeKey, usize>,
+    max_cohesion_span: usize,
+) -> Vec<(i32, i32, Interval)> {
+    let mut to_collapse = Vec::new();
+    for &(cx, cz) in columns {
+        let (chunk_coord, _, _) = TerrainWorld::column_to_chunk(cx, cz);
+        if !target_set.contains(&chunk_coord) {
+            continue;
+        }
+        let Some(ivs) = intervals_map.get(&(cx, cz)) else {
+            continue;
+        };
+        let mut lower_stable = false;
+        for (idx, &iv) in ivs.iter().enumerate() {
+            let touching_below = idx > 0 && (iv.y_min - ivs[idx - 1].y_max) <= INTERVAL_EPSILON;
+            if touching_below && lower_stable {
+                continue;
+            }
+            let support_dist = dist_map
+                .get(&NodeKey { cx, cz, idx })
+                .copied()
+                .unwrap_or(usize::MAX);
+            if support_dist == 0 {
+                lower_stable = true;
+                continue;
+            }
+            let cohesion = world
+                .materials()
+                .get(iv.material)
+                .map_or(0.0, |m| m.cohesion);
+            let max_span = max_supported_span(cohesion, max_cohesion_span);
+            if support_dist > max_span {
+                to_collapse.push((cx, cz, iv));
+                lower_stable = false;
+            } else {
+                lower_stable = true;
+            }
+        }
+    }
+    to_collapse
 }
 
 /// Multi-source 0-1 BFS propagating horizontal overhang distance from grounded
@@ -649,5 +679,35 @@ mod tests {
         assert_eq!(events[0].material, presets::GRANITE);
         // Since settle_as_rubble is false, only bedrock remains.
         assert!((world.column(8, 8).unwrap().top_height().unwrap() - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn topsoil_resting_on_stable_granite_cave_roof_does_not_collapse() {
+        let mut world = TerrainWorld::default();
+        for z in 0..16 {
+            for x in 0..16 {
+                let col = world.column_mut(x, z);
+                col.insert_material(0.0, 12.0, presets::GRANITE);
+                col.insert_material(12.0, 14.0, presets::TOPSOIL);
+            }
+        }
+        // Carve a 5-column-wide cave under granite + topsoil: granite holds (span 2 <= 5),
+        // so the topsoil resting directly on top of it must stay intact.
+        for x in 6..=10 {
+            let _ = world.column_mut(x, 8).carve_range(3.0, 7.0);
+        }
+        let dirty = world.take_dirty_chunks();
+        let mut events: Vec<CollapseEvent> = Vec::new();
+
+        let (count, _vol) =
+            resolve_overhang_collapse(&mut world, &dirty, CollapseConfig::default(), &mut events);
+
+        assert_eq!(count, 0);
+        assert_eq!(events, Vec::new());
+        assert_eq!(
+            world.column(8, 8).unwrap().query_at_y(13.0),
+            Some(presets::TOPSOIL)
+        );
+        assert_eq!(world.column(8, 8).unwrap().air_gaps(), vec![(3.0, 7.0)]);
     }
 }
