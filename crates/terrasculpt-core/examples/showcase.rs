@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MeshBuffer,
     MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3,
-    extract_chunk_mesh_buffer_with_config, presets, step_mechanics,
+    extract_chunk_mesh_buffer_with_config, fbm_2d, presets, step_mechanics,
 };
 
 struct MaterialStyle {
@@ -290,9 +290,19 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
         if i > 0 {
             vdata.push(',');
         }
-        let rgb = STYLES
+        let p_rgb = STYLES
             .get(usize::from(v.material.raw()))
             .map_or([0.5, 0.5, 0.5], |s| s.rgb);
+        let s_rgb = STYLES
+            .get(usize::from(v.blend_material.raw()))
+            .map_or(p_rgb, |s| s.rgb);
+        let w = v.blend_weight;
+        let tint = 0.94 + fbm_2d(v.position[0] * 0.35, v.position[2] * 0.35, 0x1A2B_3C4D, 3) * 0.12;
+        let rgb = [
+            ((p_rgb[0] * (1.0 - w) + s_rgb[0] * w) * tint).clamp(0.0, 1.0),
+            ((p_rgb[1] * (1.0 - w) + s_rgb[1] * w) * tint).clamp(0.0, 1.0),
+            ((p_rgb[2] * (1.0 - w) + s_rgb[2] * w) * tint).clamp(0.0, 1.0),
+        ];
         let _ = write!(
             vdata,
             "{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3}",
