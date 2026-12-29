@@ -108,10 +108,8 @@ struct ShowcaseStats {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
-    let mut world = TerrainWorld::default();
-
-    // 1. Base 32x32 (2x2 chunks) geological strata with gentle natural undulation.
+fn populate_base_strata(world: &mut TerrainWorld) {
+    // Base 32x32 (2x2 chunks) geological strata with gentle natural undulation.
     for z in 0..32_i32 {
         for x in 0..32_i32 {
             let fx = x as f32;
@@ -125,6 +123,11 @@ fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
             col.insert_material(15.0 + wave * 0.8, 16.8 + wave, presets::TOPSOIL);
         }
     }
+}
+
+fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
+    let mut world = TerrainWorld::default();
+    populate_base_strata(&mut world);
 
     // 2. Raise a rocky mountain peak in the NW quadrant and top it with granite/topsoil.
     let _ = world.apply_sculpt(&RaiseBrush {
@@ -185,6 +188,22 @@ fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
         falloff: Falloff::Linear,
     });
 
+    // 5b. Build a sand-capped bluff in the NE quadrant and undercut its base near
+    // the water table so overhang collapse settles into a natural talus rubble cone.
+    let _ = world.apply_sculpt(&RaiseBrush {
+        center_x: 25.5,
+        center_z: 6.5,
+        radius: 3.8,
+        strength: 2.8,
+        material: presets::SAND,
+        falloff: Falloff::Smooth,
+    });
+    let undercut = world.apply_sculpt(&CarveSphere {
+        center: Vec3::new(25.5, 11.2, 6.5),
+        radius: 4.2,
+        respect_hardness: false,
+    });
+
     // 6. Run localized moisture-aware soil mechanics across all dirty chunks.
     let water_table = WaterTableMoisture {
         water_level: 10.5,
@@ -210,7 +229,8 @@ fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
         excavated_volume: dig1.total_excavated_volume()
             + dig2.total_excavated_volume()
             + cave.total_excavated_volume()
-            + tunnel.total_excavated_volume(),
+            + tunnel.total_excavated_volume()
+            + undercut.total_excavated_volume(),
         slumped_volume: report.slumped_volume,
         collapsed_intervals: report.collapsed_intervals,
         collapsed_volume: report.collapsed_volume,
@@ -437,6 +457,7 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
     <button onclick="setView('cave')">Cave Slice</button>
     <button onclick="setView('quarry')">Strata Quarry</button>
     <button onclick="setView('sand')">Mountain &amp; Sand</button>
+    <button onclick="setView('talus')">Talus Collapse</button>
   </div>
 
   <div class="section-title">Cross-Section Cutaway</div>
@@ -567,6 +588,9 @@ window.setView = function(name) {{
     clipXEl.value = 33; clipZEl.value = 33;
   }} else if (name === 'sand') {{
     yaw = -0.75; pitch = 0.48; dist = 38; target = [10, 14, 17];
+    clipXEl.value = 33; clipZEl.value = 33;
+  }} else if (name === 'talus') {{
+    yaw = 2.45; pitch = 0.48; dist = 28; target = [25, 13, 7];
     clipXEl.value = 33; clipZEl.value = 33;
   }}
   clipXVal.textContent = clipXEl.value;
