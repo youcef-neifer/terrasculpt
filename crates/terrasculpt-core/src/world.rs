@@ -224,6 +224,15 @@ impl TerrainWorld {
         dirty
     }
 
+    /// Applies a [`crate::sculpt::SculptOp`] to this world and returns its
+    /// excavation summary.
+    pub fn apply_sculpt<O: crate::sculpt::SculptOp + ?Sized>(
+        &mut self,
+        op: &O,
+    ) -> crate::sculpt::SculptResult {
+        op.apply(self)
+    }
+
     /// Marks `coord` dirty, plus adjacent neighbor chunks whenever `(lx, lz)`
     /// touches a chunk boundary so border stitching and slumping stay consistent.
     fn mark_dirty_with_neighbors(&mut self, coord: ChunkCoord, lx: usize, lz: usize) {

@@ -6,10 +6,17 @@
 
 pub mod column;
 pub mod material;
+pub mod math;
+pub mod sculpt;
 pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
 pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
+pub use math::Vec3;
+pub use sculpt::{
+    CarveCapsule, CarveSphere, DepositBrush, DigBrush, Falloff, FlattenBrush, RaiseBrush, SculptOp,
+    SculptResult, SmoothBrush, dig_efficiency,
+};
 pub use world::{CHUNK_SIZE, Chunk, ChunkCoord, TerrainWorld};
 
 /// Returns the crate semantic version string.
