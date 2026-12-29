@@ -6,9 +6,11 @@
 
 pub mod column;
 pub mod material;
+pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
-pub use material::MaterialId;
+pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
+pub use world::{CHUNK_SIZE, Chunk, ChunkCoord, TerrainWorld};
 
 /// Returns the crate semantic version string.
 #[must_use]
