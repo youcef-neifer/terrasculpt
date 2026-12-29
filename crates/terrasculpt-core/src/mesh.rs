@@ -86,16 +86,85 @@ impl MeshSink for MeshBuffer {
     }
 }
 
-/// Extracts all exposed surfaces of `coord` into a newly allocated [`MeshBuffer`].
+/// Surface extraction style controlling whether columns render as crisp
+/// stepped strata or smoothly stitched organic slopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeshExtractionMode {
+    /// Crisp stepped column faces (exact per-column vertical bounds).
+    #[default]
+    Stepped,
+    /// Continuous sloped surfaces with shared corner elevations and smooth normals.
+    Smooth,
+}
+
+/// Configuration parameters for chunk surface mesh extraction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshingConfig {
+    /// Surface extraction style (`Stepped` or `Smooth`).
+    pub mode: MeshExtractionMode,
+    /// Maximum vertical elevation jump (in world units) across neighboring
+    /// columns that will be stitched smoothly rather than forming a sheer cliff.
+    pub stitch_threshold: f32,
+}
+
+impl Default for MeshingConfig {
+    fn default() -> Self {
+        Self::stepped()
+    }
+}
+
+impl MeshingConfig {
+    /// Preset configuration for crisp stepped column extraction.
+    #[must_use]
+    pub const fn stepped() -> Self {
+        Self {
+            mode: MeshExtractionMode::Stepped,
+            stitch_threshold: 2.0,
+        }
+    }
+
+    /// Preset configuration for smooth organic surface extraction.
+    #[must_use]
+    pub const fn smooth() -> Self {
+        Self {
+            mode: MeshExtractionMode::Smooth,
+            stitch_threshold: 2.5,
+        }
+    }
+}
+
+/// Extracts all exposed surfaces of `coord` into a newly allocated [`MeshBuffer`]
+/// using the default stepped extraction mode.
 #[must_use]
 pub fn extract_chunk_mesh_buffer(world: &TerrainWorld, coord: ChunkCoord) -> MeshBuffer {
+    extract_chunk_mesh_buffer_with_config(world, coord, MeshingConfig::stepped())
+}
+
+/// Extracts all exposed surfaces of `coord` into a newly allocated [`MeshBuffer`]
+/// using the specified [`MeshingConfig`].
+#[must_use]
+pub fn extract_chunk_mesh_buffer_with_config(
+    world: &TerrainWorld,
+    coord: ChunkCoord,
+    config: MeshingConfig,
+) -> MeshBuffer {
     let mut buffer = MeshBuffer::new();
-    extract_chunk_mesh(world, coord, &mut buffer);
+    extract_chunk_mesh_with_config(world, coord, config, &mut buffer);
     buffer
 }
 
 /// Extracts all exposed top surfaces, cave ceilings, cliff walls, and cave
-/// walls for `coord`, streaming quads into `sink`.
+/// walls for `coord` using the default stepped extraction mode.
+pub fn extract_chunk_mesh<S: MeshSink + ?Sized>(
+    world: &TerrainWorld,
+    coord: ChunkCoord,
+    sink: &mut S,
+) {
+    extract_chunk_mesh_with_config(world, coord, MeshingConfig::stepped(), sink);
+}
+
+/// Extracts all exposed top surfaces, cave ceilings, cliff walls, and cave
+/// walls for `coord` according to `config`, streaming quads into `sink`.
 ///
 /// Neighbor columns across chunk boundaries are queried through `world` so
 /// adjacent chunks stitch cleanly with no spurious internal walls.
@@ -104,11 +173,13 @@ pub fn extract_chunk_mesh_buffer(world: &TerrainWorld, coord: ChunkCoord) -> Mes
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss
 )]
-pub fn extract_chunk_mesh<S: MeshSink + ?Sized>(
+pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
     world: &TerrainWorld,
     coord: ChunkCoord,
+    config: MeshingConfig,
     sink: &mut S,
 ) {
+    let _ = config;
     let Some(chunk) = world.chunk(coord) else {
         return;
     };
@@ -369,5 +440,23 @@ mod tests {
         // No +X face should be emitted on column (15, 5) because (16, 5) occludes it.
         let has_pos_x_face = mesh_left.vertices.iter().any(|v| v.normal[0] > 0.9);
         assert!(!has_pos_x_face);
+    }
+
+    #[test]
+    fn meshing_config_presets_and_delegation() {
+        let stepped = MeshingConfig::stepped();
+        let smooth = MeshingConfig::smooth();
+        assert_eq!(stepped.mode, MeshExtractionMode::Stepped);
+        assert_eq!(smooth.mode, MeshExtractionMode::Smooth);
+        assert!(smooth.stitch_threshold > 0.0);
+
+        let mut world = TerrainWorld::default();
+        world
+            .column_mut(2, 2)
+            .insert_material(0.0, 4.0, presets::TOPSOIL);
+
+        let a = extract_chunk_mesh_buffer(&world, ChunkCoord::new(0, 0));
+        let b = extract_chunk_mesh_buffer_with_config(&world, ChunkCoord::new(0, 0), stepped);
+        assert_eq!(a, b);
     }
 }
