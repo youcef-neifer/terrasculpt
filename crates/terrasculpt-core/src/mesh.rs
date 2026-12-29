@@ -172,6 +172,10 @@ pub struct MeshingConfig {
     /// Power-of-two level-of-detail index in `0..=MAX_MESH_LOD`.
     /// `0` extracts every column (`step = 1`), `1` steps by `2`, up to `4` (`step = 16`).
     pub lod: u8,
+    /// Vertical depth (in world units) of downward perimeter skirt quads emitted
+    /// along chunk borders to hide T-junction cracks across mixed-LOD seams.
+    /// `0.0` disables border skirts.
+    pub border_skirt_depth: f32,
 }
 
 impl Default for MeshingConfig {
@@ -188,6 +192,7 @@ impl MeshingConfig {
             mode: MeshExtractionMode::Stepped,
             stitch_threshold: 2.0,
             lod: 0,
+            border_skirt_depth: 0.0,
         }
     }
 
@@ -198,6 +203,7 @@ impl MeshingConfig {
             mode: MeshExtractionMode::Smooth,
             stitch_threshold: 2.5,
             lod: 0,
+            border_skirt_depth: 0.0,
         }
     }
 
@@ -209,6 +215,14 @@ impl MeshingConfig {
         } else {
             lod
         };
+        self
+    }
+
+    /// Returns a copy of this configuration with downward chunk border skirts
+    /// of height `depth` (clamped to `>= 0.0`).
+    #[must_use]
+    pub const fn with_border_skirt(mut self, depth: f32) -> Self {
+        self.border_skirt_depth = if depth > 0.0 { depth } else { 0.0 };
         self
     }
 
@@ -300,10 +314,12 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
             let z1 = z0 + cell_span;
             let bounds = [x0, x1, z0, z1];
 
-            let neighbor_neg_x = world.column(cx - step_i, cz);
-            let neighbor_pos_x = world.column(cx + step_i, cz);
-            let neighbor_neg_z = world.column(cx, cz - step_i);
-            let neighbor_pos_z = world.column(cx, cz + step_i);
+            let neighbors = [
+                world.column(cx - step_i, cz),
+                world.column(cx + step_i, cz),
+                world.column(cx, cz - step_i),
+                world.column(cx, cz + step_i),
+            ];
 
             let intervals = col.intervals();
             for (idx, iv) in intervals.iter().enumerate() {
@@ -355,18 +371,78 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                     iv.y_max,
                     span_bounds,
                     iv.material,
-                    [
-                        neighbor_neg_x,
-                        neighbor_pos_x,
-                        neighbor_neg_z,
-                        neighbor_pos_z,
-                    ],
+                    neighbors,
                     top_hs,
                     bot_hs,
                     config,
                     &mut exposed_spans,
                 );
+
+                // 4. Optional downward perimeter skirt for mixed-LOD crack hiding.
+                if !covered_above && config.border_skirt_depth > INTERVAL_EPSILON {
+                    let skirt_hs = top_hs.unwrap_or([iv.y_max; 4]);
+                    emit_border_skirts(
+                        sink,
+                        (lx, lz),
+                        step,
+                        bounds,
+                        skirt_hs,
+                        iv.material,
+                        config.border_skirt_depth,
+                    );
+                }
             }
+        }
+    }
+}
+
+/// Emits downward vertical skirt quads along any chunk perimeter edges touched
+/// by local cell `(lx, lz)` of stride `step` to hide mixed-LOD seam cracks.
+fn emit_border_skirts<S: MeshSink + ?Sized>(
+    sink: &mut S,
+    local: (usize, usize),
+    step: usize,
+    bounds: [f32; 4],
+    hs: [f32; 4],
+    material: MaterialId,
+    depth: f32,
+) {
+    let (lx, lz) = local;
+    let [x0, x1, z0, z1] = bounds;
+
+    let perimeter_edges = [
+        (lx == 0, [x0, z0], [x0, z1], hs[0], hs[1], [-1.0, 0.0, 0.0]),
+        (
+            lx + step >= CHUNK_SIZE,
+            [x1, z1],
+            [x1, z0],
+            hs[2],
+            hs[3],
+            [1.0, 0.0, 0.0],
+        ),
+        (lz == 0, [x1, z0], [x0, z0], hs[3], hs[0], [0.0, 0.0, -1.0]),
+        (
+            lz + step >= CHUNK_SIZE,
+            [x0, z1],
+            [x1, z1],
+            hs[1],
+            hs[2],
+            [0.0, 0.0, 1.0],
+        ),
+    ];
+
+    for (on_border, [xa, za], [xb, zb], ya, yb, normal) in perimeter_edges {
+        if on_border {
+            sink.push_quad(
+                [
+                    [xa, ya - depth, za],
+                    [xb, yb - depth, zb],
+                    [xb, yb, zb],
+                    [xa, ya, za],
+                ],
+                normal,
+                material,
+            );
         }
     }
 }
@@ -1845,6 +1921,62 @@ mod tests {
                     "LOD {lod} border height {y} missing on adjacent chunk"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn border_skirts_emit_only_on_chunk_perimeter_when_enabled() {
+        let mut world = TerrainWorld::default();
+        // Flat 3x3 chunk world so chunk (1, 1) has zero exposed side walls without skirts.
+        for z in 0..48 {
+            for x in 0..48 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 6.0, presets::TOPSOIL);
+            }
+        }
+
+        let center = ChunkCoord::new(1, 1);
+        let no_skirt = extract_chunk_mesh_buffer_with_config(
+            &world,
+            center,
+            MeshingConfig::smooth().with_lod(1),
+        );
+        let with_skirt = extract_chunk_mesh_buffer_with_config(
+            &world,
+            center,
+            MeshingConfig::smooth().with_lod(1).with_border_skirt(2.0),
+        );
+
+        // At LOD 1 (8x8 cells), perimeter has 4 * 8 = 32 skirt quads = 64 extra triangles.
+        assert_eq!(no_skirt.triangle_count(), 8 * 8 * 2);
+        assert_eq!(
+            with_skirt.triangle_count(),
+            no_skirt.triangle_count() + 32 * 2
+        );
+
+        // Every skirt vertex must lie on the chunk's outer perimeter [16..=32] and y in [4.0, 6.0].
+        let skirt_verts: Vec<&MeshVertex> = with_skirt
+            .vertices
+            .iter()
+            .filter(|v| v.normal[1].abs() < 0.1)
+            .collect();
+        assert_eq!(skirt_verts.len(), 32 * 4);
+        for v in skirt_verts {
+            let on_x_edge =
+                (v.position[0] - 16.0).abs() < 1e-4 || (v.position[0] - 32.0).abs() < 1e-4;
+            let on_z_edge =
+                (v.position[2] - 16.0).abs() < 1e-4 || (v.position[2] - 32.0).abs() < 1e-4;
+            assert!(
+                on_x_edge || on_z_edge,
+                "skirt vertex must lie on chunk perimeter, got {:?}",
+                v.position
+            );
+            assert!(
+                (v.position[1] - 4.0).abs() < 1e-4 || (v.position[1] - 6.0).abs() < 1e-4,
+                "expected skirt y of 4.0 or 6.0, got {}",
+                v.position[1]
+            );
         }
     }
 }
