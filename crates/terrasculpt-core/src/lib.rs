@@ -23,8 +23,8 @@ pub use mechanics::{
     resolve_overhang_collapse_with_moisture, step_mechanics, step_mechanics_with_moisture,
 };
 pub use mesh::{
-    MeshBuffer, MeshExtractionMode, MeshSink, MeshVertex, MeshingConfig, extract_chunk_mesh,
-    extract_chunk_mesh_buffer, extract_chunk_mesh_buffer_with_config,
+    MAX_MESH_LOD, MeshBuffer, MeshExtractionMode, MeshSink, MeshVertex, MeshingConfig,
+    extract_chunk_mesh, extract_chunk_mesh_buffer, extract_chunk_mesh_buffer_with_config,
     extract_chunk_mesh_with_config,
 };
 pub use query::{RaycastHit, aabb_intersects_solid, raycast};

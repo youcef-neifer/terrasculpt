@@ -158,6 +158,9 @@ pub enum MeshExtractionMode {
     Smooth,
 }
 
+/// Maximum supported power-of-two chunk mesh LOD level (`2^4 = 16 = CHUNK_SIZE`).
+pub const MAX_MESH_LOD: u8 = 4;
+
 /// Configuration parameters for chunk surface mesh extraction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshingConfig {
@@ -166,6 +169,9 @@ pub struct MeshingConfig {
     /// Maximum vertical elevation jump (in world units) across neighboring
     /// columns that will be stitched smoothly rather than forming a sheer cliff.
     pub stitch_threshold: f32,
+    /// Power-of-two level-of-detail index in `0..=MAX_MESH_LOD`.
+    /// `0` extracts every column (`step = 1`), `1` steps by `2`, up to `4` (`step = 16`).
+    pub lod: u8,
 }
 
 impl Default for MeshingConfig {
@@ -181,6 +187,7 @@ impl MeshingConfig {
         Self {
             mode: MeshExtractionMode::Stepped,
             stitch_threshold: 2.0,
+            lod: 0,
         }
     }
 
@@ -190,7 +197,30 @@ impl MeshingConfig {
         Self {
             mode: MeshExtractionMode::Smooth,
             stitch_threshold: 2.5,
+            lod: 0,
         }
+    }
+
+    /// Returns a copy of this configuration with `lod` clamped to `0..=MAX_MESH_LOD`.
+    #[must_use]
+    pub const fn with_lod(mut self, lod: u8) -> Self {
+        self.lod = if lod > MAX_MESH_LOD {
+            MAX_MESH_LOD
+        } else {
+            lod
+        };
+        self
+    }
+
+    /// Returns the column stride (`1, 2, 4, 8, or 16`) corresponding to `self.lod`.
+    #[must_use]
+    pub const fn lod_step(self) -> usize {
+        let clamped = if self.lod > MAX_MESH_LOD {
+            MAX_MESH_LOD
+        } else {
+            self.lod
+        };
+        1usize << clamped
     }
 }
 
@@ -1517,5 +1547,26 @@ mod tests {
             (max_w - min_w) > 0.02,
             "expected non-uniform blend variation along border: {weights:?}"
         );
+    }
+
+    #[test]
+    fn meshing_config_lod_clamping_and_step_sizes() {
+        let base = MeshingConfig::smooth();
+        assert_eq!(base.lod, 0);
+        assert_eq!(base.lod_step(), 1);
+
+        assert_eq!(base.with_lod(1).lod_step(), 2);
+        assert_eq!(base.with_lod(2).lod_step(), 4);
+        assert_eq!(base.with_lod(3).lod_step(), 8);
+        assert_eq!(base.with_lod(MAX_MESH_LOD).lod_step(), CHUNK_SIZE);
+
+        let clamped = base.with_lod(99);
+        assert_eq!(clamped.lod, MAX_MESH_LOD);
+        assert_eq!(clamped.lod_step(), CHUNK_SIZE);
+
+        // Even if the field is set directly past MAX_MESH_LOD, lod_step stays safe.
+        let mut raw = MeshingConfig::stepped();
+        raw.lod = 12;
+        assert_eq!(raw.lod_step(), CHUNK_SIZE);
     }
 }
