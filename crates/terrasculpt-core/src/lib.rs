@@ -7,12 +7,17 @@
 pub mod column;
 pub mod material;
 pub mod math;
+pub mod mechanics;
 pub mod sculpt;
 pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
 pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
 pub use math::Vec3;
+pub use mechanics::{
+    CollapseConfig, CollapseEvent, MechanicsHook, MechanicsReport, NoopMechanicsHook, SlumpConfig,
+    relax_slumping, resolve_overhang_collapse, step_mechanics,
+};
 pub use sculpt::{
     CarveCapsule, CarveSphere, DepositBrush, DigBrush, Falloff, FlattenBrush, RaiseBrush, SculptOp,
     SculptResult, SmoothBrush, dig_efficiency,

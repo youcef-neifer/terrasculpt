@@ -1,0 +1,653 @@
+//! Localized multiscale earth mechanics: angle-of-repose soil slumping and
+//! cohesion-driven overhang/cave-ceiling collapse.
+//!
+//! All simulation passes operate strictly on caller-specified [`ChunkCoord`]
+//! regions (typically the dirty chunks from recent sculpting edits) and emit
+//! structured [`CollapseEvent`]s through an abstract [`MechanicsHook`] so host
+//! engines can spawn debris or rigid bodies without coupling to a specific
+//! physics engine.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::column::{INTERVAL_EPSILON, Interval};
+use crate::material::MaterialId;
+use crate::world::{CHUNK_SIZE, ChunkCoord, TerrainWorld};
+
+/// Structured event emitted whenever an unsupported overhang or detached earth
+/// span collapses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CollapseEvent {
+    /// Discrete column X coordinate of the collapsed interval.
+    pub column_x: i32,
+    /// Discrete column Z coordinate of the collapsed interval.
+    pub column_z: i32,
+    /// Lower elevation of the collapsed interval before detaching.
+    pub y_min: f32,
+    /// Upper elevation of the collapsed interval before detaching.
+    pub y_max: f32,
+    /// Material of the collapsed span.
+    pub material: MaterialId,
+    /// World-space volume of the collapsed span (`thickness * cell_size^2`).
+    pub volume: f32,
+}
+
+/// Abstract callback hook receiving collapse events from local earth mechanics.
+pub trait MechanicsHook {
+    /// Called once for each interval that detaches due to insufficient support.
+    fn on_collapse(&mut self, event: CollapseEvent);
+}
+
+/// No-op [`MechanicsHook`] that discards collapse events.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopMechanicsHook;
+
+impl MechanicsHook for NoopMechanicsHook {
+    fn on_collapse(&mut self, _event: CollapseEvent) {}
+}
+
+impl MechanicsHook for Vec<CollapseEvent> {
+    fn on_collapse(&mut self, event: CollapseEvent) {
+        self.push(event);
+    }
+}
+
+/// Configuration for localized angle-of-repose slumping passes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlumpConfig {
+    /// Number of relaxation iterations per step.
+    pub iterations: usize,
+    /// Fraction of excess slope height transferred per iteration in `(0.0, 0.5]`.
+    pub transfer_rate: f32,
+    /// Minimum vertical height transfer required to apply an update.
+    pub min_transfer: f32,
+}
+
+impl Default for SlumpConfig {
+    fn default() -> Self {
+        Self {
+            iterations: 4,
+            transfer_rate: 0.4,
+            min_transfer: 0.01,
+        }
+    }
+}
+
+/// Configuration for localized overhang and cave-ceiling structural collapse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CollapseConfig {
+    /// Maximum unsupported horizontal reach (in columns) for a material with
+    /// cohesion `1.0`. Materials with cohesion `c` support up to
+    /// `floor(c * max_cohesion_span)` columns from a grounded column.
+    pub max_cohesion_span: usize,
+    /// When `true`, collapsed material settles onto the floor directly beneath
+    /// the air gap (conserving mass) in addition to emitting [`CollapseEvent`].
+    /// When `false`, the collapsed interval is removed so a host physics engine
+    /// can spawn rigid-body debris instead.
+    pub settle_as_rubble: bool,
+}
+
+impl Default for CollapseConfig {
+    fn default() -> Self {
+        Self {
+            max_cohesion_span: 6,
+            settle_as_rubble: true,
+        }
+    }
+}
+
+/// Summary returned by [`step_mechanics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MechanicsReport {
+    /// Total earth volume redistributed by angle-of-repose slumping.
+    pub slumped_volume: f32,
+    /// Number of unsupported intervals that collapsed.
+    pub collapsed_intervals: usize,
+    /// Total earth volume detached by overhang/island collapse.
+    pub collapsed_volume: f32,
+}
+
+/// Runs localized overhang collapse followed by angle-of-repose slumping on
+/// `chunks` (typically from [`TerrainWorld::take_dirty_chunks`]).
+pub fn step_mechanics<H: MechanicsHook + ?Sized>(
+    world: &mut TerrainWorld,
+    chunks: &[ChunkCoord],
+    slump: SlumpConfig,
+    collapse: CollapseConfig,
+    hook: &mut H,
+) -> MechanicsReport {
+    let (collapsed_intervals, collapsed_volume) =
+        resolve_overhang_collapse(world, chunks, collapse, hook);
+    let slumped_volume = relax_slumping(world, chunks, slump);
+    MechanicsReport {
+        slumped_volume,
+        collapsed_intervals,
+        collapsed_volume,
+    }
+}
+
+/// Performs localized angle-of-repose thermal relaxation over columns in
+/// `chunks`, transferring loose surface material to lower 4-neighbors while
+/// conserving total volume.
+///
+/// Returns the total volume redistributed across all iterations.
+pub fn relax_slumping(world: &mut TerrainWorld, chunks: &[ChunkCoord], config: SlumpConfig) -> f32 {
+    if chunks.is_empty() || config.iterations == 0 {
+        return 0.0;
+    }
+
+    let rate = config.transfer_rate.clamp(0.0, 0.5);
+    let min_transfer = config.min_transfer.max(INTERVAL_EPSILON);
+    if rate <= 0.0 {
+        return 0.0;
+    }
+
+    let cell = world.cell_size();
+    let cell_area = cell * cell;
+    let active_columns = collect_chunk_columns(world, chunks);
+    let mut total_moved_volume = 0.0_f32;
+
+    for _ in 0..config.iterations {
+        // Compute all outgoing transfers from a read-only pass so relaxation is
+        // symmetric and order-independent.
+        let mut outgoing: Vec<(i32, i32, f32, MaterialId)> = Vec::new();
+        let mut incoming: HashMap<(i32, i32), Vec<(MaterialId, f32)>> = HashMap::new();
+
+        for &(cx, cz) in &active_columns {
+            let Some(top_iv) = world
+                .column(cx, cz)
+                .and_then(|c| c.intervals().last().copied())
+            else {
+                continue;
+            };
+            let Some(props) = world.materials().get(top_iv.material) else {
+                continue;
+            };
+            let slope_tan = props.max_slope_tan();
+            if !slope_tan.is_finite() {
+                continue;
+            }
+
+            let max_diff = slope_tan * cell;
+            let mut lower_neighbors: [(i32, i32, f32); 4] = [(0, 0, 0.0); 4];
+            let mut count = 0usize;
+            let mut sum_excess = 0.0_f32;
+            let mut max_excess = 0.0_f32;
+
+            for (nx, nz) in [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)] {
+                // Only slump into allocated columns so we do not spontaneously
+                // expand the sparse world infinitely into unallocated chunks.
+                let Some(ncol) = world.column(nx, nz) else {
+                    continue;
+                };
+                let nh = ncol.top_height().unwrap_or(0.0);
+                let diff = top_iv.y_max - nh;
+                if diff > max_diff {
+                    let excess = diff - max_diff;
+                    lower_neighbors[count] = (nx, nz, excess);
+                    count += 1;
+                    sum_excess += excess;
+                    max_excess = max_excess.max(excess);
+                }
+            }
+
+            if count == 0 || sum_excess <= INTERVAL_EPSILON {
+                continue;
+            }
+
+            let desired_remove = (max_excess * rate).min(top_iv.thickness());
+            if desired_remove < min_transfer {
+                continue;
+            }
+
+            outgoing.push((cx, cz, desired_remove, top_iv.material));
+            for &(nx, nz, excess) in &lower_neighbors[..count] {
+                let share = desired_remove * (excess / sum_excess);
+                if share > INTERVAL_EPSILON {
+                    incoming
+                        .entry((nx, nz))
+                        .or_default()
+                        .push((top_iv.material, share));
+                }
+            }
+        }
+
+        if outgoing.is_empty() {
+            break;
+        }
+
+        for (cx, cz, amount, _mat) in outgoing {
+            if let Some(top) = world
+                .column(cx, cz)
+                .and_then(crate::column::ColumnStack::top_height)
+            {
+                let _ = world.column_mut(cx, cz).carve_range(top - amount, top);
+                total_moved_volume += amount * cell_area;
+            }
+        }
+
+        for ((nx, nz), deposits) in incoming {
+            let col = world.column_mut(nx, nz);
+            for (mat, amount) in deposits {
+                col.raise_top(amount, mat);
+            }
+        }
+    }
+
+    total_moved_volume
+}
+
+/// Key identifying a single vertical interval inside a column `(cx, cz)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct NodeKey {
+    cx: i32,
+    cz: i32,
+    idx: usize,
+}
+
+/// Checks structural support for all suspended intervals (cave ceilings,
+/// overhangs, and detached islands) within `chunks` and collapses any span
+/// whose distance from a grounded support exceeds its material's cohesion limit.
+///
+/// Returns `(collapsed_intervals, collapsed_volume)`.
+pub fn resolve_overhang_collapse<H: MechanicsHook + ?Sized>(
+    world: &mut TerrainWorld,
+    chunks: &[ChunkCoord],
+    config: CollapseConfig,
+    hook: &mut H,
+) -> (usize, f32) {
+    if chunks.is_empty() {
+        return (0, 0.0);
+    }
+
+    let target_set: HashSet<ChunkCoord> = chunks.iter().copied().collect();
+    let search_list = collect_halo_chunks(world, &target_set);
+    let columns = collect_chunk_columns(world, &search_list);
+
+    // Snapshot intervals per column in the search region and determine which
+    // intervals are directly grounded (connected to the base of their column
+    // without crossing an air gap).
+    let mut intervals_map: HashMap<(i32, i32), Vec<Interval>> =
+        HashMap::with_capacity(columns.len());
+    let mut dist_map: HashMap<NodeKey, usize> = HashMap::new();
+    let mut queue: VecDeque<NodeKey> = VecDeque::new();
+
+    for &(cx, cz) in &columns {
+        let Some(col) = world.column(cx, cz) else {
+            continue;
+        };
+        if col.is_empty() {
+            continue;
+        }
+        let ivs = col.intervals().to_vec();
+
+        // Grounded spans: every interval starting from index 0 while touching
+        // the previous interval without an air gap.
+        let mut grounded = true;
+        for (idx, iv) in ivs.iter().enumerate() {
+            if idx > 0 && (iv.y_min - ivs[idx - 1].y_max) > INTERVAL_EPSILON {
+                grounded = false;
+            }
+            if grounded {
+                let key = NodeKey { cx, cz, idx };
+                dist_map.insert(key, 0);
+                queue.push_back(key);
+            }
+        }
+
+        intervals_map.insert((cx, cz), ivs);
+    }
+
+    let dist_map =
+        propagate_support_distances(&intervals_map, dist_map, queue, config.max_cohesion_span);
+
+    // Collect unsupported intervals inside the target chunks.
+    let cell = world.cell_size();
+    let cell_area = cell * cell;
+    let mut to_collapse: Vec<(i32, i32, Interval)> = Vec::new();
+
+    for &(cx, cz) in &columns {
+        let (chunk_coord, _, _) = TerrainWorld::column_to_chunk(cx, cz);
+        if !target_set.contains(&chunk_coord) {
+            continue;
+        }
+        let Some(ivs) = intervals_map.get(&(cx, cz)) else {
+            continue;
+        };
+        for (idx, &iv) in ivs.iter().enumerate() {
+            let key = NodeKey { cx, cz, idx };
+            let support_dist = dist_map.get(&key).copied().unwrap_or(usize::MAX);
+            if support_dist == 0 {
+                continue;
+            }
+            let cohesion = world
+                .materials()
+                .get(iv.material)
+                .map_or(0.0, |m| m.cohesion);
+            let max_span = max_supported_span(cohesion, config.max_cohesion_span);
+            if support_dist > max_span {
+                to_collapse.push((cx, cz, iv));
+            }
+        }
+    }
+
+    let mut collapsed_intervals = 0usize;
+    let mut collapsed_volume = 0.0_f32;
+
+    for (cx, cz, iv) in to_collapse {
+        let volume = iv.thickness() * cell_area;
+        let _ = world.column_mut(cx, cz).carve_range(iv.y_min, iv.y_max);
+
+        hook.on_collapse(CollapseEvent {
+            column_x: cx,
+            column_z: cz,
+            y_min: iv.y_min,
+            y_max: iv.y_max,
+            material: iv.material,
+            volume,
+        });
+
+        if config.settle_as_rubble {
+            let floor_y = world.column(cx, cz).map_or(0.0, |col| {
+                col.intervals()
+                    .iter()
+                    .filter(|lower| lower.y_max <= iv.y_min + INTERVAL_EPSILON)
+                    .map(|lower| lower.y_max)
+                    .next_back()
+                    .unwrap_or(0.0)
+            });
+            world.column_mut(cx, cz).insert_material(
+                floor_y,
+                floor_y + iv.thickness(),
+                iv.material,
+            );
+        }
+
+        collapsed_intervals += 1;
+        collapsed_volume += volume;
+    }
+
+    (collapsed_intervals, collapsed_volume)
+}
+
+/// Multi-source 0-1 BFS propagating horizontal overhang distance from grounded
+/// intervals across touching vertical and overlapping 4-connected neighbors.
+fn propagate_support_distances(
+    intervals_map: &HashMap<(i32, i32), Vec<Interval>>,
+    mut dist_map: HashMap<NodeKey, usize>,
+    mut queue: VecDeque<NodeKey>,
+    max_cohesion_span: usize,
+) -> HashMap<NodeKey, usize> {
+    while let Some(node) = queue.pop_front() {
+        let cur_dist = dist_map[&node];
+        let Some(col_ivs) = intervals_map.get(&(node.cx, node.cz)) else {
+            continue;
+        };
+        let cur_iv = col_ivs[node.idx];
+
+        // Vertical touching neighbors in the same column share support distance.
+        if node.idx > 0 && (cur_iv.y_min - col_ivs[node.idx - 1].y_max) <= INTERVAL_EPSILON {
+            let below = NodeKey {
+                cx: node.cx,
+                cz: node.cz,
+                idx: node.idx - 1,
+            };
+            if dist_map.get(&below).copied().unwrap_or(usize::MAX) > cur_dist {
+                dist_map.insert(below, cur_dist);
+                queue.push_front(below);
+            }
+        }
+        if node.idx + 1 < col_ivs.len()
+            && (col_ivs[node.idx + 1].y_min - cur_iv.y_max) <= INTERVAL_EPSILON
+        {
+            let above = NodeKey {
+                cx: node.cx,
+                cz: node.cz,
+                idx: node.idx + 1,
+            };
+            if dist_map.get(&above).copied().unwrap_or(usize::MAX) > cur_dist {
+                dist_map.insert(above, cur_dist);
+                queue.push_front(above);
+            }
+        }
+
+        // Horizontal 4-connected neighbors increment horizontal overhang distance by 1.
+        let next_dist = cur_dist + 1;
+        if next_dist > max_cohesion_span {
+            continue;
+        }
+        for (nx, nz) in [
+            (node.cx - 1, node.cz),
+            (node.cx + 1, node.cz),
+            (node.cx, node.cz - 1),
+            (node.cx, node.cz + 1),
+        ] {
+            let Some(neighbor_ivs) = intervals_map.get(&(nx, nz)) else {
+                continue;
+            };
+            for (nidx, niv) in neighbor_ivs.iter().enumerate() {
+                if cur_iv.y_min < niv.y_max && niv.y_min < cur_iv.y_max {
+                    let nkey = NodeKey {
+                        cx: nx,
+                        cz: nz,
+                        idx: nidx,
+                    };
+                    if dist_map.get(&nkey).copied().unwrap_or(usize::MAX) > next_dist {
+                        dist_map.insert(nkey, next_dist);
+                        queue.push_back(nkey);
+                    }
+                }
+            }
+        }
+    }
+    dist_map
+}
+
+/// Collects allocated chunks within a 1-chunk halo around `targets`.
+fn collect_halo_chunks(world: &TerrainWorld, targets: &HashSet<ChunkCoord>) -> Vec<ChunkCoord> {
+    let mut search_chunks = HashSet::new();
+    for &coord in targets {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let neighbor = ChunkCoord::new(coord.x + dx, coord.z + dz);
+                if world.chunk(neighbor).is_some() {
+                    search_chunks.insert(neighbor);
+                }
+            }
+        }
+    }
+    search_chunks.into_iter().collect()
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn max_supported_span(cohesion: f32, max_cohesion_span: usize) -> usize {
+    (cohesion.clamp(0.0, 1.0) * max_cohesion_span as f32).floor() as usize
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn collect_chunk_columns(world: &TerrainWorld, chunks: &[ChunkCoord]) -> Vec<(i32, i32)> {
+    let size = CHUNK_SIZE as i32;
+    let mut cols = Vec::with_capacity(chunks.len() * CHUNK_SIZE * CHUNK_SIZE);
+    let mut seen: HashSet<ChunkCoord> = HashSet::with_capacity(chunks.len());
+
+    for &coord in chunks {
+        if !seen.insert(coord) || world.chunk(coord).is_none() {
+            continue;
+        }
+        let base_x = coord.x * size;
+        let base_z = coord.z * size;
+        for lz in 0..size {
+            for lx in 0..size {
+                cols.push((base_x + lx, base_z + lz));
+            }
+        }
+    }
+    cols
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material::presets;
+
+    fn total_world_volume(world: &TerrainWorld) -> f32 {
+        let cell_area = world.cell_size() * world.cell_size();
+        world
+            .chunks()
+            .flat_map(|(_, chunk)| chunk.columns().iter())
+            .map(|col| col.total_solid_thickness() * cell_area)
+            .sum()
+    }
+
+    #[test]
+    fn sand_tower_slumps_and_conserves_mass() {
+        let mut world = TerrainWorld::default();
+        for z in 0..16 {
+            for x in 0..16 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 2.0, presets::SAND);
+            }
+        }
+        // Build a sharp sand spire in the center.
+        world.column_mut(8, 8).raise_top(10.0, presets::SAND);
+        let volume_before = total_world_volume(&world);
+        let dirty = world.take_dirty_chunks();
+
+        let moved = relax_slumping(
+            &mut world,
+            &dirty,
+            SlumpConfig {
+                iterations: 20,
+                transfer_rate: 0.4,
+                min_transfer: 0.005,
+            },
+        );
+        assert!(moved > 0.0);
+
+        let center_h = world.column(8, 8).unwrap().top_height().unwrap();
+        let neighbor_h = world.column(9, 8).unwrap().top_height().unwrap();
+        assert!(center_h < 12.0, "spire should slump downward");
+        assert!(neighbor_h > 2.0, "neighbors should receive slumped sand");
+
+        let volume_after = total_world_volume(&world);
+        assert!(
+            (volume_before - volume_after).abs() < 1e-2,
+            "mass should be conserved: before={volume_before}, after={volume_after}"
+        );
+    }
+
+    #[test]
+    fn granite_pillar_does_not_slump() {
+        let mut world = TerrainWorld::default();
+        for z in 0..16 {
+            for x in 0..16 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 2.0, presets::BEDROCK);
+            }
+        }
+        world.column_mut(8, 8).raise_top(10.0, presets::BEDROCK);
+        let dirty = world.take_dirty_chunks();
+
+        let moved = relax_slumping(&mut world, &dirty, SlumpConfig::default());
+        assert!(moved.abs() < f32::EPSILON);
+        assert!((world.column(8, 8).unwrap().top_height().unwrap() - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sand_overhang_collapses_and_settles_as_rubble() {
+        let mut world = TerrainWorld::default();
+        for z in 0..16 {
+            for x in 0..16 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 10.0, presets::SAND);
+            }
+        }
+        // Carve a hollow chamber under sand at (8, 8).
+        let _ = world.column_mut(8, 8).carve_range(2.0, 6.0);
+        assert_eq!(world.column(8, 8).unwrap().air_gaps().len(), 1);
+
+        let volume_before = total_world_volume(&world);
+        let dirty = world.take_dirty_chunks();
+        let mut events: Vec<CollapseEvent> = Vec::new();
+
+        let (count, vol) =
+            resolve_overhang_collapse(&mut world, &dirty, CollapseConfig::default(), &mut events);
+
+        assert_eq!(count, 1);
+        assert!((vol - 4.0).abs() < 1e-3);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].material, presets::SAND);
+
+        // Air gap is eliminated and mass settled onto the floor.
+        assert_eq!(
+            world.column(8, 8).unwrap().air_gaps(),
+            [] as [(f32, f32); 0]
+        );
+        let volume_after = total_world_volume(&world);
+        assert!((volume_before - volume_after).abs() < 1e-3);
+    }
+
+    #[test]
+    fn granite_cave_arch_remains_stable() {
+        let mut world = TerrainWorld::default();
+        for z in 0..16 {
+            for x in 0..16 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 12.0, presets::GRANITE);
+            }
+        }
+        // Carve a 3-column-wide tunnel under granite: well within granite's cohesion span.
+        for x in 7..=9 {
+            let _ = world.column_mut(x, 8).carve_range(3.0, 7.0);
+        }
+        let dirty = world.take_dirty_chunks();
+        let mut events: Vec<CollapseEvent> = Vec::new();
+
+        let (count, _vol) =
+            resolve_overhang_collapse(&mut world, &dirty, CollapseConfig::default(), &mut events);
+
+        assert_eq!(count, 0);
+        assert_eq!(events, Vec::new());
+        assert_eq!(world.column(8, 8).unwrap().air_gaps(), vec![(3.0, 7.0)]);
+    }
+
+    #[test]
+    fn floating_rock_island_collapses_despite_high_cohesion() {
+        let mut world = TerrainWorld::default();
+        // Create a completely detached floating granite block at (8, 8) with air below.
+        world
+            .column_mut(8, 8)
+            .insert_material(0.0, 2.0, presets::BEDROCK);
+        world
+            .column_mut(8, 8)
+            .insert_material(8.0, 11.0, presets::GRANITE);
+
+        let dirty = world.take_dirty_chunks();
+        let mut events: Vec<CollapseEvent> = Vec::new();
+
+        let report = step_mechanics(
+            &mut world,
+            &dirty,
+            SlumpConfig::default(),
+            CollapseConfig {
+                max_cohesion_span: 6,
+                settle_as_rubble: false,
+            },
+            &mut events,
+        );
+
+        assert_eq!(report.collapsed_intervals, 1);
+        assert!((report.collapsed_volume - 3.0).abs() < 1e-3);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].material, presets::GRANITE);
+        // Since settle_as_rubble is false, only bedrock remains.
+        assert!((world.column(8, 8).unwrap().top_height().unwrap() - 2.0).abs() < 1e-4);
+    }
+}
