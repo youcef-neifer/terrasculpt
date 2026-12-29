@@ -59,6 +59,14 @@ pub struct MaterialProperties {
     pub angle_of_repose_deg: f32,
     /// Bulk material density in kg/m³.
     pub density: f32,
+    /// Void fraction in `[0.0, 1.0]` representing how much water the material
+    /// can absorb before pore pressure destabilizes it.
+    pub porosity: f32,
+    /// Cohesion adjustment in `[-1.0, 1.0]` at moderate dampness (`moisture = 0.5`).
+    ///
+    /// Positive values model capillary binding (e.g., damp sand holding steeper
+    /// slopes); negative values model softening (e.g., slippery wet clay).
+    pub wet_cohesion_delta: f32,
 }
 
 impl MaterialProperties {
@@ -81,7 +89,25 @@ impl MaterialProperties {
             cohesion: cohesion.clamp(0.0, 1.0),
             angle_of_repose_deg: angle_of_repose_deg.clamp(1.0, 90.0),
             density: density.max(1.0),
+            porosity: 0.0,
+            wet_cohesion_delta: 0.0,
         }
+    }
+
+    /// Configures `porosity` (`[0.0, 1.0]`) and `wet_cohesion_delta` (`[-1.0, 1.0]`).
+    #[must_use]
+    pub fn with_moisture_profile(mut self, porosity: f32, wet_cohesion_delta: f32) -> Self {
+        self.porosity = if porosity.is_finite() {
+            porosity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.wet_cohesion_delta = if wet_cohesion_delta.is_finite() {
+            wet_cohesion_delta.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self
     }
 
     /// Returns `true` if this material cannot be excavated (`hardness` is infinite).
@@ -90,16 +116,52 @@ impl MaterialProperties {
         self.hardness.is_infinite()
     }
 
+    /// Computes effective cohesion in `[0.0, 1.0]` at normalized `moisture` in `[0.0, 1.0]`.
+    ///
+    /// Moderate moisture (`0.0..=0.5`) applies `wet_cohesion_delta`, while
+    /// saturation (`0.5..=1.0`) introduces pore-water weakening proportional to
+    /// [`Self::porosity`].
+    #[must_use]
+    pub fn effective_cohesion(&self, moisture: f32) -> f32 {
+        let m = if moisture.is_finite() {
+            moisture.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let damp_factor = (m * 2.0).min(1.0);
+        let sat_factor = ((m - 0.5) * 2.0).max(0.0);
+        let capillary = self.wet_cohesion_delta * damp_factor * (1.0 - sat_factor);
+        let liquefaction = self.porosity * sat_factor * 0.65;
+        (self.cohesion + capillary - liquefaction).clamp(0.0, 1.0)
+    }
+
+    /// Computes effective angle of repose in degrees `(1.0..=90.0)` at `moisture`.
+    #[must_use]
+    pub fn effective_repose_deg(&self, moisture: f32) -> f32 {
+        if self.angle_of_repose_deg >= 89.99 {
+            return 90.0;
+        }
+        let delta_c = self.effective_cohesion(moisture) - self.cohesion;
+        (self.angle_of_repose_deg + delta_c * 35.0).clamp(1.0, 90.0)
+    }
+
     /// Returns the tangent of [`Self::angle_of_repose_deg`], representing the
-    /// maximum stable vertical rise per unit horizontal distance.
+    /// maximum stable vertical rise per unit horizontal distance in dry conditions.
     ///
     /// Returns `f32::INFINITY` when `angle_of_repose_deg >= 90.0`.
     #[must_use]
     pub fn max_slope_tan(&self) -> f32 {
-        if self.angle_of_repose_deg >= 89.99 {
+        self.effective_max_slope_tan(0.0)
+    }
+
+    /// Returns the tangent of [`Self::effective_repose_deg`] at `moisture`.
+    #[must_use]
+    pub fn effective_max_slope_tan(&self, moisture: f32) -> f32 {
+        let deg = self.effective_repose_deg(moisture);
+        if deg >= 89.99 {
             f32::INFINITY
         } else {
-            self.angle_of_repose_deg.to_radians().tan()
+            deg.to_radians().tan()
         }
     }
 }
@@ -124,29 +186,35 @@ impl MaterialRegistry {
     #[must_use]
     pub fn with_earth_presets() -> Self {
         let mut reg = Self::new();
-        let id = reg.register(MaterialProperties::new("topsoil", 0.25, 0.20, 40.0, 1300.0));
+        let id = reg.register(
+            MaterialProperties::new("topsoil", 0.25, 0.20, 40.0, 1300.0)
+                .with_moisture_profile(0.45, 0.10),
+        );
         debug_assert_eq!(id, presets::TOPSOIL);
-        let id = reg.register(MaterialProperties::new("sand", 0.15, 0.05, 34.0, 1600.0));
+        let id = reg.register(
+            MaterialProperties::new("sand", 0.15, 0.05, 34.0, 1600.0)
+                .with_moisture_profile(0.40, 0.25),
+        );
         debug_assert_eq!(id, presets::SAND);
-        let id = reg.register(MaterialProperties::new("clay", 0.45, 0.55, 62.0, 1850.0));
+        let id = reg.register(
+            MaterialProperties::new("clay", 0.45, 0.55, 62.0, 1850.0)
+                .with_moisture_profile(0.35, -0.25),
+        );
         debug_assert_eq!(id, presets::CLAY);
-        let id = reg.register(MaterialProperties::new(
-            "limestone",
-            0.75,
-            0.85,
-            85.0,
-            2400.0,
-        ));
+        let id = reg.register(
+            MaterialProperties::new("limestone", 0.75, 0.85, 85.0, 2400.0)
+                .with_moisture_profile(0.12, -0.05),
+        );
         debug_assert_eq!(id, presets::LIMESTONE);
-        let id = reg.register(MaterialProperties::new("granite", 0.95, 0.95, 89.0, 2650.0));
+        let id = reg.register(
+            MaterialProperties::new("granite", 0.95, 0.95, 89.0, 2650.0)
+                .with_moisture_profile(0.02, 0.0),
+        );
         debug_assert_eq!(id, presets::GRANITE);
-        let id = reg.register(MaterialProperties::new(
-            "bedrock",
-            f32::INFINITY,
-            1.0,
-            90.0,
-            3000.0,
-        ));
+        let id = reg.register(
+            MaterialProperties::new("bedrock", f32::INFINITY, 1.0, 90.0, 3000.0)
+                .with_moisture_profile(0.0, 0.0),
+        );
         debug_assert_eq!(id, presets::BEDROCK);
         reg
     }
@@ -227,5 +295,35 @@ mod tests {
         assert!((props.angle_of_repose_deg - 90.0).abs() < f32::EPSILON);
         assert!((props.density - 1.0).abs() < f32::EPSILON);
         assert_eq!(reg.get(MaterialId::new(999)), None);
+    }
+
+    #[test]
+    fn damp_sand_gains_cohesion_and_steeper_repose_than_dry_or_saturated() {
+        let reg = MaterialRegistry::with_earth_presets();
+        let sand = reg.get(presets::SAND).unwrap();
+
+        let c_dry = sand.effective_cohesion(0.0);
+        let c_damp = sand.effective_cohesion(0.5);
+        let c_sat = sand.effective_cohesion(1.0);
+
+        assert!(c_damp > c_dry, "damp sand should gain capillary cohesion");
+        assert!(
+            c_sat < c_damp,
+            "saturated sand should weaken from liquefaction"
+        );
+        assert!(sand.effective_repose_deg(0.5) > sand.effective_repose_deg(0.0));
+        assert!(sand.effective_max_slope_tan(0.5) > sand.max_slope_tan());
+    }
+
+    #[test]
+    fn wet_clay_softens_while_bedrock_stays_unaffected() {
+        let reg = MaterialRegistry::with_earth_presets();
+        let clay = reg.get(presets::CLAY).unwrap();
+        let bedrock = reg.get(presets::BEDROCK).unwrap();
+
+        assert!(clay.effective_cohesion(0.5) < clay.effective_cohesion(0.0));
+        assert!(clay.effective_repose_deg(1.0) < clay.effective_repose_deg(0.0));
+        assert!((bedrock.effective_cohesion(1.0) - 1.0).abs() < 1e-5);
+        assert!(bedrock.effective_max_slope_tan(1.0).is_infinite());
     }
 }
