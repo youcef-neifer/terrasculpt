@@ -275,13 +275,16 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
     };
 
     let cell = world.cell_size();
+    let step = config.lod_step();
+    let step_i = step as i32;
+    let cell_span = cell * step as f32;
     let size = CHUNK_SIZE as i32;
     let base_cx = coord.x * size;
     let base_cz = coord.z * size;
     let mut exposed_spans: Vec<(f32, f32)> = Vec::new();
 
-    for lz in 0..CHUNK_SIZE {
-        for lx in 0..CHUNK_SIZE {
+    for lz in (0..CHUNK_SIZE).step_by(step) {
+        for lx in (0..CHUNK_SIZE).step_by(step) {
             let Some(col) = chunk.get(lx, lz) else {
                 continue;
             };
@@ -292,15 +295,15 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
             let cx = base_cx + lx as i32;
             let cz = base_cz + lz as i32;
             let x0 = cx as f32 * cell;
-            let x1 = x0 + cell;
+            let x1 = x0 + cell_span;
             let z0 = cz as f32 * cell;
-            let z1 = z0 + cell;
+            let z1 = z0 + cell_span;
             let bounds = [x0, x1, z0, z1];
 
-            let neighbor_neg_x = world.column(cx - 1, cz);
-            let neighbor_pos_x = world.column(cx + 1, cz);
-            let neighbor_neg_z = world.column(cx, cz - 1);
-            let neighbor_pos_z = world.column(cx, cz + 1);
+            let neighbor_neg_x = world.column(cx - step_i, cz);
+            let neighbor_pos_x = world.column(cx + step_i, cz);
+            let neighbor_neg_z = world.column(cx, cz - step_i);
+            let neighbor_pos_z = world.column(cx, cz + step_i);
 
             let intervals = col.intervals();
             for (idx, iv) in intervals.iter().enumerate() {
@@ -420,12 +423,31 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
         }
         MeshExtractionMode::Smooth => {
             let (cx, cz) = column;
-            let hs = smooth_quad_corner_heights(world, cx, cz, y, config.stitch_threshold, is_top);
-            let ns = smooth_quad_corner_normals(world, cx, cz, y, config.stitch_threshold, is_top);
-            let (bm, bw) = smooth_quad_material_blends(
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let step_i = config.lod_step() as i32;
+            let hs = smooth_quad_corner_heights_step(
                 world,
                 cx,
                 cz,
+                step_i,
+                y,
+                config.stitch_threshold,
+                is_top,
+            );
+            let ns = smooth_quad_corner_normals_step(
+                world,
+                cx,
+                cz,
+                step_i,
+                y,
+                config.stitch_threshold,
+                is_top,
+            );
+            let (bm, bw) = smooth_quad_material_blends_step(
+                world,
+                cx,
+                cz,
+                step_i,
                 material,
                 y,
                 config.stitch_threshold,
@@ -477,7 +499,11 @@ struct SideEdge {
 /// Emits exposed vertical side quads for an interval against its 4-connected
 /// neighbors (`-X`, `+X`, `-Z`, `+Z`), stitching to smoothed corner heights and
 /// skipping redundant micro-step slivers when in [`MeshExtractionMode::Smooth`].
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::too_many_arguments
+)]
 fn emit_column_side_faces<S: MeshSink + ?Sized>(
     world: &TerrainWorld,
     sink: &mut S,
@@ -495,13 +521,14 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
 ) {
     let [x0, x1, z0, z1] = bounds;
     let (cx, cz) = column;
+    let step_i = config.lod_step() as i32;
 
     let edges = [
         SideEdge {
             p_a: [x0, z0],
             p_b: [x0, z1],
             v_a: (cx, cz),
-            v_b: (cx, cz + 1),
+            v_b: (cx, cz + step_i),
             corner_a: 0,
             corner_b: 1,
             normal: [-1.0, 0.0, 0.0],
@@ -509,8 +536,8 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
         SideEdge {
             p_a: [x1, z1],
             p_b: [x1, z0],
-            v_a: (cx + 1, cz + 1),
-            v_b: (cx + 1, cz),
+            v_a: (cx + step_i, cz + step_i),
+            v_b: (cx + step_i, cz),
             corner_a: 2,
             corner_b: 3,
             normal: [1.0, 0.0, 0.0],
@@ -518,7 +545,7 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
         SideEdge {
             p_a: [x1, z0],
             p_b: [x0, z0],
-            v_a: (cx + 1, cz),
+            v_a: (cx + step_i, cz),
             v_b: (cx, cz),
             corner_a: 3,
             corner_b: 0,
@@ -527,8 +554,8 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
         SideEdge {
             p_a: [x0, z1],
             p_b: [x1, z1],
-            v_a: (cx, cz + 1),
-            v_b: (cx + 1, cz + 1),
+            v_a: (cx, cz + step_i),
+            v_b: (cx + step_i, cz + step_i),
             corner_a: 1,
             corner_b: 2,
             normal: [0.0, 0.0, 1.0],
@@ -558,7 +585,7 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
 
 /// Emits a single vertical side quad for exposed span `[s0, s1]`, applying
 /// smooth-mode micro-step suppression and corner height stitching.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
 fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
     world: &TerrainWorld,
     sink: &mut S,
@@ -589,12 +616,13 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
     let (span_bot, span_top, span_has_air_below) = span_bounds;
     let at_top = top_hs.is_some() && (iv_y_max - s1).abs() <= INTERVAL_EPSILON;
     let at_bot = bot_hs.is_some() && (s0 - iv_y_min).abs() <= INTERVAL_EPSILON;
+    let neighbor_threshold = config.stitch_threshold * config.lod_step() as f32;
 
     // Suppress any exposed side sub-span (including multi-strata slices) that
     // lies inside a height range already bridged smoothly by adjacent top
     // surfaces or cave ceilings.
     if let Some(ncol) = neighbor {
-        if let Some(ny) = closest_exposed_elevation(ncol, span_top, config.stitch_threshold, true)
+        if let Some(ny) = closest_exposed_elevation(ncol, span_top, neighbor_threshold, true)
             && ny <= span_top + INTERVAL_EPSILON
             && s0 >= ny - INTERVAL_EPSILON
             && s1 <= span_top + INTERVAL_EPSILON
@@ -602,8 +630,7 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
             return;
         }
         if span_has_air_below
-            && let Some(ny) =
-                closest_exposed_elevation(ncol, span_bot, config.stitch_threshold, false)
+            && let Some(ny) = closest_exposed_elevation(ncol, span_bot, neighbor_threshold, false)
             && ny >= span_bot - INTERVAL_EPSILON
             && s0 >= span_bot - INTERVAL_EPSILON
             && s1 <= ny + INTERVAL_EPSILON
@@ -718,7 +745,6 @@ fn emit_side_faces<F: FnMut(f32, f32)>(
 /// corner height—preventing triangular tears on steep slopes while preserving
 /// crisp breaks at sheer cliffs and cave portals.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn sample_smooth_corner_height(
     world: &TerrainWorld,
     vx: i32,
@@ -727,7 +753,29 @@ pub fn sample_smooth_corner_height(
     stitch_threshold: f32,
     is_top: bool,
 ) -> f32 {
-    let threshold = stitch_threshold.max(0.0);
+    sample_smooth_corner_height_with_tolerance(
+        world,
+        vx,
+        vz,
+        reference_y,
+        stitch_threshold,
+        stitch_threshold,
+        is_top,
+    )
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn sample_smooth_corner_height_with_tolerance(
+    world: &TerrainWorld,
+    vx: i32,
+    vz: i32,
+    reference_y: f32,
+    cluster_threshold: f32,
+    anchor_tolerance: f32,
+    is_top: bool,
+) -> f32 {
+    let cluster_thresh = cluster_threshold.max(0.0);
+    let anchor_tol = anchor_tolerance.max(cluster_thresh);
     let mut candidates: Vec<f32> = Vec::with_capacity(8);
 
     for (cx, cz) in [(vx - 1, vz - 1), (vx, vz - 1), (vx - 1, vz), (vx, vz)] {
@@ -742,9 +790,9 @@ pub fn sample_smooth_corner_height(
 
     candidates.sort_unstable_by(f32::total_cmp);
 
-    // Find the candidate closest to `reference_y` within `threshold`.
+    // Find the candidate closest to `reference_y` within `anchor_tol`.
     let mut best_idx: Option<usize> = None;
-    let mut best_diff = threshold;
+    let mut best_diff = anchor_tol;
     for (i, &y) in candidates.iter().enumerate() {
         let diff = (y - reference_y).abs();
         if diff <= best_diff {
@@ -758,13 +806,13 @@ pub fn sample_smooth_corner_height(
     };
 
     // Expand left and right through the connected component where consecutive
-    // sorted elevations differ by at most `threshold`.
+    // sorted elevations differ by at most `cluster_thresh`.
     let mut lo = anchor;
-    while lo > 0 && (candidates[lo] - candidates[lo - 1]) <= threshold {
+    while lo > 0 && (candidates[lo] - candidates[lo - 1]) <= cluster_thresh {
         lo -= 1;
     }
     let mut hi = anchor;
-    while hi + 1 < candidates.len() && (candidates[hi + 1] - candidates[hi]) <= threshold {
+    while hi + 1 < candidates.len() && (candidates[hi + 1] - candidates[hi]) <= cluster_thresh {
         hi += 1;
     }
 
@@ -805,11 +853,59 @@ pub fn smooth_quad_corner_heights(
     stitch_threshold: f32,
     is_top: bool,
 ) -> [f32; 4] {
+    smooth_quad_corner_heights_step(world, cx, cz, 1, reference_y, stitch_threshold, is_top)
+}
+
+/// Returns the 4 smoothed corner elevations for a macro-cell spanning
+/// `[cx, cx + step] x [cz, cz + step]`.
+#[allow(clippy::cast_precision_loss)]
+fn smooth_quad_corner_heights_step(
+    world: &TerrainWorld,
+    cx: i32,
+    cz: i32,
+    step: i32,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> [f32; 4] {
+    let anchor_tol = stitch_threshold * step as f32;
     [
-        sample_smooth_corner_height(world, cx, cz, reference_y, stitch_threshold, is_top),
-        sample_smooth_corner_height(world, cx, cz + 1, reference_y, stitch_threshold, is_top),
-        sample_smooth_corner_height(world, cx + 1, cz + 1, reference_y, stitch_threshold, is_top),
-        sample_smooth_corner_height(world, cx + 1, cz, reference_y, stitch_threshold, is_top),
+        sample_smooth_corner_height_with_tolerance(
+            world,
+            cx,
+            cz,
+            reference_y,
+            stitch_threshold,
+            anchor_tol,
+            is_top,
+        ),
+        sample_smooth_corner_height_with_tolerance(
+            world,
+            cx,
+            cz + step,
+            reference_y,
+            stitch_threshold,
+            anchor_tol,
+            is_top,
+        ),
+        sample_smooth_corner_height_with_tolerance(
+            world,
+            cx + step,
+            cz + step,
+            reference_y,
+            stitch_threshold,
+            anchor_tol,
+            is_top,
+        ),
+        sample_smooth_corner_height_with_tolerance(
+            world,
+            cx + step,
+            cz,
+            reference_y,
+            stitch_threshold,
+            anchor_tol,
+            is_top,
+        ),
     ]
 }
 
@@ -827,18 +923,62 @@ pub fn sample_smooth_corner_normal(
     stitch_threshold: f32,
     is_top: bool,
 ) -> [f32; 3] {
-    let cell = world.cell_size();
-    let h_neg_x =
-        sample_smooth_corner_height(world, vx - 1, vz, reference_y, stitch_threshold, is_top);
-    let h_pos_x =
-        sample_smooth_corner_height(world, vx + 1, vz, reference_y, stitch_threshold, is_top);
-    let h_neg_z =
-        sample_smooth_corner_height(world, vx, vz - 1, reference_y, stitch_threshold, is_top);
-    let h_pos_z =
-        sample_smooth_corner_height(world, vx, vz + 1, reference_y, stitch_threshold, is_top);
+    sample_smooth_corner_normal_step(world, vx, vz, 1, reference_y, stitch_threshold, is_top)
+}
 
-    let dh_dx = (h_pos_x - h_neg_x) / (2.0 * cell);
-    let dh_dz = (h_pos_z - h_neg_z) / (2.0 * cell);
+/// Computes a smooth outward-facing unit normal at grid corner `(vx, vz)` using
+/// central finite differences across `±step` grid columns.
+#[allow(clippy::cast_precision_loss)]
+fn sample_smooth_corner_normal_step(
+    world: &TerrainWorld,
+    vx: i32,
+    vz: i32,
+    step: i32,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> [f32; 3] {
+    let span = world.cell_size() * step as f32;
+    let anchor_tol = stitch_threshold * (step * 2) as f32;
+    let h_neg_x = sample_smooth_corner_height_with_tolerance(
+        world,
+        vx - step,
+        vz,
+        reference_y,
+        stitch_threshold,
+        anchor_tol,
+        is_top,
+    );
+    let h_pos_x = sample_smooth_corner_height_with_tolerance(
+        world,
+        vx + step,
+        vz,
+        reference_y,
+        stitch_threshold,
+        anchor_tol,
+        is_top,
+    );
+    let h_neg_z = sample_smooth_corner_height_with_tolerance(
+        world,
+        vx,
+        vz - step,
+        reference_y,
+        stitch_threshold,
+        anchor_tol,
+        is_top,
+    );
+    let h_pos_z = sample_smooth_corner_height_with_tolerance(
+        world,
+        vx,
+        vz + step,
+        reference_y,
+        stitch_threshold,
+        anchor_tol,
+        is_top,
+    );
+
+    let dh_dx = (h_pos_x - h_neg_x) / (2.0 * span);
+    let dh_dz = (h_pos_z - h_neg_z) / (2.0 * span);
 
     let sign = if is_top { 1.0_f32 } else { -1.0_f32 };
     let nx = -dh_dx * sign;
@@ -863,11 +1003,57 @@ pub fn smooth_quad_corner_normals(
     stitch_threshold: f32,
     is_top: bool,
 ) -> [[f32; 3]; 4] {
+    smooth_quad_corner_normals_step(world, cx, cz, 1, reference_y, stitch_threshold, is_top)
+}
+
+/// Returns the 4 smoothed corner normals for a macro-cell spanning
+/// `[cx, cx + step] x [cz, cz + step]`.
+fn smooth_quad_corner_normals_step(
+    world: &TerrainWorld,
+    cx: i32,
+    cz: i32,
+    step: i32,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> [[f32; 3]; 4] {
     [
-        sample_smooth_corner_normal(world, cx, cz, reference_y, stitch_threshold, is_top),
-        sample_smooth_corner_normal(world, cx, cz + 1, reference_y, stitch_threshold, is_top),
-        sample_smooth_corner_normal(world, cx + 1, cz + 1, reference_y, stitch_threshold, is_top),
-        sample_smooth_corner_normal(world, cx + 1, cz, reference_y, stitch_threshold, is_top),
+        sample_smooth_corner_normal_step(
+            world,
+            cx,
+            cz,
+            step,
+            reference_y,
+            stitch_threshold,
+            is_top,
+        ),
+        sample_smooth_corner_normal_step(
+            world,
+            cx,
+            cz + step,
+            step,
+            reference_y,
+            stitch_threshold,
+            is_top,
+        ),
+        sample_smooth_corner_normal_step(
+            world,
+            cx + step,
+            cz + step,
+            step,
+            reference_y,
+            stitch_threshold,
+            is_top,
+        ),
+        sample_smooth_corner_normal_step(
+            world,
+            cx + step,
+            cz,
+            step,
+            reference_y,
+            stitch_threshold,
+            is_top,
+        ),
     ]
 }
 
@@ -978,7 +1164,37 @@ pub fn smooth_quad_material_blends(
     stitch_threshold: f32,
     is_top: bool,
 ) -> ([MaterialId; 4], [f32; 4]) {
-    let corners = [(cx, cz), (cx, cz + 1), (cx + 1, cz + 1), (cx + 1, cz)];
+    smooth_quad_material_blends_step(
+        world,
+        cx,
+        cz,
+        1,
+        primary,
+        reference_y,
+        stitch_threshold,
+        is_top,
+    )
+}
+
+/// Returns the 4 `(blend_materials, blend_weights)` arrays for a macro-cell
+/// spanning `[cx, cx + step] x [cz, cz + step]`.
+#[allow(clippy::too_many_arguments)]
+fn smooth_quad_material_blends_step(
+    world: &TerrainWorld,
+    cx: i32,
+    cz: i32,
+    step: i32,
+    primary: MaterialId,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> ([MaterialId; 4], [f32; 4]) {
+    let corners = [
+        (cx, cz),
+        (cx, cz + step),
+        (cx + step, cz + step),
+        (cx + step, cz),
+    ];
     let mut mats = [primary; 4];
     let mut weights = [0.0_f32; 4];
     for (i, (vx, vz)) in corners.into_iter().enumerate() {
@@ -1568,5 +1784,67 @@ mod tests {
         let mut raw = MeshingConfig::stepped();
         raw.lod = 12;
         assert_eq!(raw.lod_step(), CHUNK_SIZE);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn chunk_lod_reduces_triangles_and_aligns_chunk_borders() {
+        let mut world = TerrainWorld::default();
+        // Build a 2x1 chunk sloped ramp (32x16 columns) rising along +X.
+        for z in 0..16 {
+            for x in 0..32 {
+                let h = 4.0 + x as f32 * 0.4;
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::TOPSOIL);
+            }
+        }
+
+        let mut prev_tris = usize::MAX;
+        for lod in 0..=MAX_MESH_LOD {
+            let cfg = MeshingConfig::smooth().with_lod(lod);
+            let left = extract_chunk_mesh_buffer_with_config(&world, ChunkCoord::new(0, 0), cfg);
+            let right = extract_chunk_mesh_buffer_with_config(&world, ChunkCoord::new(1, 0), cfg);
+
+            assert!(!left.is_empty(), "LOD {lod} should emit triangles");
+            assert!(
+                left.triangle_count() < prev_tris,
+                "LOD {lod} ({}) should have fewer triangles than LOD {} ({prev_tris})",
+                left.triangle_count(),
+                lod.saturating_sub(1),
+            );
+            prev_tris = left.triangle_count();
+
+            // Verify sloped normals tilt toward -X on the +X rising ramp.
+            let top_verts: Vec<&MeshVertex> =
+                left.vertices.iter().filter(|v| v.normal[1] > 0.5).collect();
+            assert_ne!(top_verts.len(), 0);
+            assert!(
+                top_verts.iter().any(|v| v.normal[0] < -0.15),
+                "LOD {lod} smooth ramp should have tilted -X normals"
+            );
+
+            // Verify shared border x = 16.0 has matching heights on left & right chunks.
+            let left_border_ys: Vec<f32> = left
+                .vertices
+                .iter()
+                .filter(|v| (v.position[0] - 16.0).abs() < 1e-4 && v.normal[1] > 0.5)
+                .map(|v| v.position[1])
+                .collect();
+            let right_border_ys: Vec<f32> = right
+                .vertices
+                .iter()
+                .filter(|v| (v.position[0] - 16.0).abs() < 1e-4 && v.normal[1] > 0.5)
+                .map(|v| v.position[1])
+                .collect();
+            assert_ne!(left_border_ys.len(), 0);
+            assert_eq!(left_border_ys.len(), right_border_ys.len());
+            for y in &left_border_ys {
+                assert!(
+                    right_border_ys.iter().any(|ry| (ry - y).abs() < 1e-4),
+                    "LOD {lod} border height {y} missing on adjacent chunk"
+                );
+            }
+        }
     }
 }
