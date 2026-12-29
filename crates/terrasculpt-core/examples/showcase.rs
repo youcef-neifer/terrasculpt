@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MeshBuffer,
-    MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3,
-    extract_chunk_mesh_buffer_with_config, fbm_2d, presets, step_mechanics,
+    MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture,
+    extract_chunk_mesh_buffer_with_config, fbm_2d, presets, step_mechanics_with_moisture,
 };
 
 struct MaterialStyle {
@@ -103,6 +103,8 @@ struct ShowcaseStats {
     excavated_volume: f32,
     slumped_volume: f32,
     collapsed_intervals: usize,
+    collapsed_volume: f32,
+    water_level: f32,
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -183,10 +185,14 @@ fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
         falloff: Falloff::Linear,
     });
 
-    // 6. Run localized soil mechanics across all dirty chunks.
+    // 6. Run localized moisture-aware soil mechanics across all dirty chunks.
+    let water_table = WaterTableMoisture {
+        water_level: 10.5,
+        capillary_height: 3.5,
+    };
     let dirty = world.take_dirty_chunks();
     let mut events = Vec::new();
-    let report = step_mechanics(
+    let report = step_mechanics_with_moisture(
         &mut world,
         &dirty,
         SlumpConfig {
@@ -195,6 +201,7 @@ fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
             min_transfer: 0.01,
         },
         CollapseConfig::default(),
+        &water_table,
         &mut events,
     );
 
@@ -206,6 +213,8 @@ fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
             + tunnel.total_excavated_volume(),
         slumped_volume: report.slumped_volume,
         collapsed_intervals: report.collapsed_intervals,
+        collapsed_volume: report.collapsed_volume,
+        water_level: water_table.water_level,
     };
 
     (world, stats)
@@ -418,6 +427,8 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
     <div><b>{excavated:.0} m&sup3;</b>Excavated</div>
     <div><b>{slumped:.1} m&sup3;</b>Sand Slumped</div>
     <div><b>{collapsed}</b>Collapsed Spans</div>
+    <div><b>{collapsed_vol:.1} m&sup3;</b>Collapsed Rubble</div>
+    <div><b>y = {water_level:.1} m</b>Water Table</div>
   </div>
 
   <div class="section-title">Camera Views</div>
@@ -658,6 +669,8 @@ resize();
         excavated = stats.excavated_volume,
         slumped = stats.slumped_volume,
         collapsed = stats.collapsed_intervals,
+        collapsed_vol = stats.collapsed_volume,
+        water_level = stats.water_level,
         legend_html = legend_html,
         vdata = vdata,
         idata = idata,
