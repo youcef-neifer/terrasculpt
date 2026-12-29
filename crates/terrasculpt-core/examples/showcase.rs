@@ -1,7 +1,8 @@
 //! Visual showcase & exporter for `terrasculpt-core`.
 //!
-//! Builds a 32x32 multi-strata terrain scene (mountain, terraced quarry pit,
-//! slumped sand dune, underground cavern, and sloped mine tunnel), extracts the
+//! Builds a 64x64 (0.5 m cell size, 32m x 32m) multi-strata terrain scene
+//! (mountain, terraced quarry pit, slumped sand dune, underground cavern,
+//! sloped mine tunnel, and undercut NE overhang collapse), extracts the
 //! surface mesh, and exports:
 //! - `terrasculpt_showcase.obj` + `terrasculpt_showcase.mtl` (Wavefront 3D mesh)
 //! - `terrasculpt_viewer.html` (self-contained interactive WebGL 3D viewer)
@@ -16,8 +17,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use terrasculpt_core::{
-    CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MeshBuffer,
-    MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture,
+    CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialRegistry,
+    MeshBuffer, MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture,
     extract_chunk_mesh_buffer_with_config, fbm_2d, presets, step_mechanics_with_moisture,
 };
 
@@ -109,12 +110,13 @@ struct ShowcaseStats {
 
 #[allow(clippy::cast_precision_loss)]
 fn populate_base_strata(world: &mut TerrainWorld) {
-    // Base 32x32 (2x2 chunks) geological strata with gentle natural undulation.
-    for z in 0..32_i32 {
-        for x in 0..32_i32 {
-            let fx = x as f32;
-            let fz = z as f32;
-            let wave = (fx * 0.22).sin() * 0.8 + (fz * 0.19).cos() * 0.8;
+    // Base 64x64 (4x4 chunks at 0.5 m cell size = 32m x 32m) geological strata.
+    let cell = world.cell_size();
+    for z in 0..64_i32 {
+        for x in 0..64_i32 {
+            let wx = (x as f32 + 0.5) * cell;
+            let wz = (z as f32 + 0.5) * cell;
+            let wave = (wx * 0.22).sin() * 0.8 + (wz * 0.19).cos() * 0.8;
             let col = world.column_mut(x, z);
             col.insert_material(0.0, 2.0, presets::BEDROCK);
             col.insert_material(2.0, 9.0 + wave * 0.4, presets::GRANITE);
@@ -126,7 +128,7 @@ fn populate_base_strata(world: &mut TerrainWorld) {
 }
 
 fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
-    let mut world = TerrainWorld::default();
+    let mut world = TerrainWorld::new(0.5, MaterialRegistry::with_earth_presets());
     populate_base_strata(&mut world);
 
     // 2. Raise a rocky mountain peak in the NW quadrant and top it with granite/topsoil.
@@ -215,11 +217,14 @@ fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
         &mut world,
         &dirty,
         SlumpConfig {
-            iterations: 8,
+            iterations: 12,
             transfer_rate: 0.35,
             min_transfer: 0.01,
         },
-        CollapseConfig::default(),
+        CollapseConfig {
+            max_cohesion_span: 10,
+            ..CollapseConfig::default()
+        },
         &water_table,
         &mut events,
     );
@@ -444,7 +449,7 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
 <canvas id="gl"></canvas>
 <div class="hud">
   <h1>TerraSculpt Showcase</h1>
-  <div class="sub">Real 2.5D Layered Interval Mesh (32&times;32 columns)</div>
+  <div class="sub">Real 2.5D Layered Interval Mesh (64&times;64 columns @ 0.5 m)</div>
   <div class="stats">
     <div><b>{verts}</b>Vertices</div>
     <div><b>{tris}</b>Triangles</div>
