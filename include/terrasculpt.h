@@ -23,6 +23,10 @@ extern "C" {
 #define TS_MATERIAL_GRANITE   ((uint16_t)4)
 #define TS_MATERIAL_BEDROCK   ((uint16_t)5)
 
+/* Mesh extraction modes for TsMeshingConfig::mode. */
+#define TS_MESH_MODE_STEPPED  ((uint8_t)0)
+#define TS_MESH_MODE_SMOOTH   ((uint8_t)1)
+
 /* Opaque handles. */
 typedef struct TsWorld TsWorld;
 typedef struct TsMeshBuffer TsMeshBuffer;
@@ -37,8 +41,18 @@ typedef struct TsVertex {
     float position[3];
     float normal[3];
     uint16_t material_id;
-    uint16_t reserved;
+    uint16_t blend_material_id;
+    float blend_weight;
 } TsVertex;
+
+typedef struct TsMeshingConfig {
+    uint8_t mode;
+    uint8_t lod;
+    uint16_t reserved;
+    float stitch_threshold;
+    float border_skirt_depth;
+    float wall_smoothing;
+} TsMeshingConfig;
 
 typedef struct TsRaycastHit {
     TsVec3 position;
@@ -117,10 +131,18 @@ bool terrasculpt_world_raycast(
     TsRaycastHit *out_hit);
 
 /* Chunk surface mesh extraction */
+TsMeshingConfig terrasculpt_meshing_config_smooth(void);
+
 TsMeshBuffer *terrasculpt_world_extract_chunk_mesh(
     const TsWorld *world,
     int32_t chunk_x,
     int32_t chunk_z);
+
+TsMeshBuffer *terrasculpt_world_extract_chunk_mesh_with_config(
+    const TsWorld *world,
+    int32_t chunk_x,
+    int32_t chunk_z,
+    TsMeshingConfig config);
 
 size_t terrasculpt_mesh_vertex_count(const TsMeshBuffer *mesh);
 const TsVertex *terrasculpt_mesh_vertices(const TsMeshBuffer *mesh);

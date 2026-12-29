@@ -8,12 +8,19 @@ use std::ptr;
 
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialId,
-    MaterialRegistry, NoopMechanicsHook, RaiseBrush, SlumpConfig, TerrainWorld, Vec3,
-    extract_chunk_mesh_buffer, raycast, step_mechanics,
+    MaterialRegistry, MeshExtractionMode, MeshingConfig, NoopMechanicsHook, RaiseBrush,
+    SlumpConfig, TerrainWorld, Vec3, extract_chunk_mesh_buffer_with_config, raycast,
+    step_mechanics,
 };
 
 /// Current C ABI version number.
 pub const ABI_VERSION: u32 = 1;
+
+/// Stepped column mesh extraction mode (`TsMeshingConfig::mode`).
+pub const TS_MESH_MODE_STEPPED: u8 = 0;
+
+/// Smooth organic mesh extraction mode (`TsMeshingConfig::mode`).
+pub const TS_MESH_MODE_SMOOTH: u8 = 1;
 
 /// Opaque handle owning a [`TerrainWorld`].
 pub struct TsWorld {
@@ -64,8 +71,66 @@ pub struct TsVertex {
     pub normal: [f32; 3],
     /// Dominant material identifier for this face.
     pub material_id: u16,
-    /// Explicit struct padding for stable C ABI alignment.
+    /// Secondary material blended across strata boundaries.
+    pub blend_material_id: u16,
+    /// Blend weight in `[0.0, 1.0]` weighting `blend_material_id` over `material_id`.
+    pub blend_weight: f32,
+}
+
+/// C-compatible chunk mesh extraction configuration.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TsMeshingConfig {
+    /// Extraction style (`TS_MESH_MODE_STEPPED` or `TS_MESH_MODE_SMOOTH`).
+    pub mode: u8,
+    /// Power-of-two level-of-detail index in `0..=4`.
+    pub lod: u8,
+    /// Explicit padding for stable C ABI alignment.
     pub reserved: u16,
+    /// Maximum vertical jump (world units) stitched smoothly rather than forming a cliff.
+    pub stitch_threshold: f32,
+    /// Downward perimeter skirt depth (world units) for mixed-LOD seams (`0.0` disables).
+    pub border_skirt_depth: f32,
+    /// Horizontal XZ wall corner smoothing strength in `[0.0, 0.35]`.
+    pub wall_smoothing: f32,
+}
+
+impl From<TsMeshingConfig> for MeshingConfig {
+    fn from(cfg: TsMeshingConfig) -> Self {
+        let base = if cfg.mode == TS_MESH_MODE_SMOOTH {
+            Self::smooth()
+        } else {
+            Self::stepped()
+        };
+        Self {
+            mode: if cfg.mode == TS_MESH_MODE_SMOOTH {
+                MeshExtractionMode::Smooth
+            } else {
+                MeshExtractionMode::Stepped
+            },
+            stitch_threshold: cfg.stitch_threshold,
+            ..base
+        }
+        .with_lod(cfg.lod)
+        .with_border_skirt(cfg.border_skirt_depth)
+        .with_wall_smoothing(cfg.wall_smoothing)
+    }
+}
+
+impl From<MeshingConfig> for TsMeshingConfig {
+    fn from(cfg: MeshingConfig) -> Self {
+        Self {
+            mode: match cfg.mode {
+                MeshExtractionMode::Stepped => TS_MESH_MODE_STEPPED,
+                MeshExtractionMode::Smooth => TS_MESH_MODE_SMOOTH,
+            },
+            lod: cfg.lod,
+            reserved: 0,
+            stitch_threshold: cfg.stitch_threshold,
+            border_skirt_depth: cfg.border_skirt_depth,
+            wall_smoothing: cfg.wall_smoothing,
+        }
+    }
 }
 
 /// C-compatible raycast hit result.
@@ -364,8 +429,14 @@ pub unsafe extern "C" fn terrasculpt_world_raycast(
     true
 }
 
-/// Extracts the exposed surface mesh for chunk `(chunk_x, chunk_z)` into a
-/// newly allocated [`TsMeshBuffer`].
+/// Returns the default smooth organic [`TsMeshingConfig`] preset.
+#[unsafe(no_mangle)]
+pub extern "C" fn terrasculpt_meshing_config_smooth() -> TsMeshingConfig {
+    MeshingConfig::smooth().into()
+}
+
+/// Extracts the exposed surface mesh for chunk `(chunk_x, chunk_z)` using the
+/// default stepped extraction preset into a newly allocated [`TsMeshBuffer`].
 ///
 /// Must be freed with [`terrasculpt_mesh_free`].
 ///
@@ -379,10 +450,41 @@ pub unsafe extern "C" fn terrasculpt_world_extract_chunk_mesh(
     chunk_z: i32,
 ) -> *mut TsMeshBuffer {
     // SAFETY: Caller guarantees `world` is valid when non-null.
+    unsafe {
+        terrasculpt_world_extract_chunk_mesh_with_config(
+            world,
+            chunk_x,
+            chunk_z,
+            MeshingConfig::stepped().into(),
+        )
+    }
+}
+
+/// Extracts the exposed surface mesh for chunk `(chunk_x, chunk_z)` using
+/// `config` (supporting smooth mode, LOD, border skirts, and XZ wall smoothing)
+/// into a newly allocated [`TsMeshBuffer`].
+///
+/// Must be freed with [`terrasculpt_mesh_free`].
+///
+/// # Safety
+///
+/// `world` must be a valid non-null pointer to a live [`TsWorld`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn terrasculpt_world_extract_chunk_mesh_with_config(
+    world: *const TsWorld,
+    chunk_x: i32,
+    chunk_z: i32,
+    config: TsMeshingConfig,
+) -> *mut TsMeshBuffer {
+    // SAFETY: Caller guarantees `world` is valid when non-null.
     let Some(w) = (unsafe { world.as_ref() }) else {
         return ptr::null_mut();
     };
-    let buf = extract_chunk_mesh_buffer(&w.inner, ChunkCoord::new(chunk_x, chunk_z));
+    let buf = extract_chunk_mesh_buffer_with_config(
+        &w.inner,
+        ChunkCoord::new(chunk_x, chunk_z),
+        config.into(),
+    );
     let vertices = buf
         .vertices
         .into_iter()
@@ -390,7 +492,8 @@ pub unsafe extern "C" fn terrasculpt_world_extract_chunk_mesh(
             position: v.position,
             normal: v.normal,
             material_id: v.material.raw(),
-            reserved: 0,
+            blend_material_id: v.blend_material.raw(),
+            blend_weight: v.blend_weight,
         })
         .collect();
     Box::into_raw(Box::new(TsMeshBuffer {
@@ -531,6 +634,65 @@ mod tests {
             assert!(!terrasculpt_mesh_indices(mesh).is_null());
 
             terrasculpt_mesh_free(mesh);
+            terrasculpt_world_free(world);
+        }
+    }
+
+    #[test]
+    fn ffi_smooth_meshing_lod_skirts_and_blend_weights() {
+        let world = terrasculpt_world_new(1.0);
+        assert!(!world.is_null());
+
+        unsafe {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let mat = if x < 8 {
+                        presets::TOPSOIL.raw()
+                    } else {
+                        presets::SAND.raw()
+                    };
+                    terrasculpt_world_insert_column_material(world, x, z, 0.0, 5.0, mat);
+                }
+            }
+
+            let smooth_cfg = terrasculpt_meshing_config_smooth();
+            assert_eq!(smooth_cfg.mode, TS_MESH_MODE_SMOOTH);
+            assert_eq!(smooth_cfg.lod, 0);
+
+            let lod0 = terrasculpt_world_extract_chunk_mesh_with_config(world, 0, 0, smooth_cfg);
+            let mut lod1_cfg = smooth_cfg;
+            lod1_cfg.lod = 1;
+            let lod1 = terrasculpt_world_extract_chunk_mesh_with_config(world, 0, 0, lod1_cfg);
+            let mut skirt_cfg = lod1_cfg;
+            skirt_cfg.border_skirt_depth = 2.0;
+            let lod1_skirt =
+                terrasculpt_world_extract_chunk_mesh_with_config(world, 0, 0, skirt_cfg);
+
+            let n0 = terrasculpt_mesh_index_count(lod0);
+            let n1 = terrasculpt_mesh_index_count(lod1);
+            let n1_skirt = terrasculpt_mesh_index_count(lod1_skirt);
+            assert!(
+                n1 < n0,
+                "LOD 1 ({n1}) should emit fewer indices than LOD 0 ({n0})"
+            );
+            assert!(
+                n1_skirt > n1,
+                "border skirt ({n1_skirt}) should add perimeter indices over ({n1})"
+            );
+
+            // Verify non-zero blend weights across the topsoil/sand boundary.
+            let vcount = terrasculpt_mesh_vertex_count(lod0);
+            let verts = std::slice::from_raw_parts(terrasculpt_mesh_vertices(lod0), vcount);
+            assert!(
+                verts
+                    .iter()
+                    .any(|v| v.blend_weight > 0.0 && v.blend_material_id != v.material_id),
+                "expected blended vertices along topsoil/sand border"
+            );
+
+            terrasculpt_mesh_free(lod0);
+            terrasculpt_mesh_free(lod1);
+            terrasculpt_mesh_free(lod1_skirt);
             terrasculpt_world_free(world);
         }
     }
