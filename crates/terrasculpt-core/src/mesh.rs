@@ -201,7 +201,6 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
     config: MeshingConfig,
     sink: &mut S,
 ) {
-    let _ = config;
     let Some(chunk) = world.chunk(coord) else {
         return;
     };
@@ -227,6 +226,7 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
             let x1 = x0 + cell;
             let z0 = cz as f32 * cell;
             let z1 = z0 + cell;
+            let bounds = [x0, x1, z0, z1];
 
             let neighbor_neg_x = world.column(cx - 1, cz);
             let neighbor_pos_x = world.column(cx + 1, cz);
@@ -240,15 +240,15 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                     .get(idx + 1)
                     .is_some_and(|next| (next.y_min - iv.y_max) <= INTERVAL_EPSILON);
                 if !covered_above {
-                    sink.push_quad(
-                        [
-                            [x0, iv.y_max, z0],
-                            [x0, iv.y_max, z1],
-                            [x1, iv.y_max, z1],
-                            [x1, iv.y_max, z0],
-                        ],
-                        [0.0, 1.0, 0.0],
+                    emit_horizontal_face(
+                        world,
+                        sink,
+                        (cx, cz),
+                        bounds,
+                        iv.y_max,
                         iv.material,
+                        config,
+                        true,
                     );
                 }
 
@@ -256,22 +256,22 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                 let exposed_below =
                     idx > 0 && (iv.y_min - intervals[idx - 1].y_max) > INTERVAL_EPSILON;
                 if exposed_below {
-                    sink.push_quad(
-                        [
-                            [x0, iv.y_min, z0],
-                            [x1, iv.y_min, z0],
-                            [x1, iv.y_min, z1],
-                            [x0, iv.y_min, z1],
-                        ],
-                        [0.0, -1.0, 0.0],
+                    emit_horizontal_face(
+                        world,
+                        sink,
+                        (cx, cz),
+                        bounds,
+                        iv.y_min,
                         iv.material,
+                        config,
+                        false,
                     );
                 }
 
                 // 3. Exposed side faces against each 4-connected neighbor.
                 emit_column_side_faces(
                     sink,
-                    [x0, x1, z0, z1],
+                    bounds,
                     iv.y_min,
                     iv.y_max,
                     iv.material,
@@ -282,6 +282,68 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                         neighbor_pos_z,
                     ],
                     &mut exposed_spans,
+                );
+            }
+        }
+    }
+}
+
+/// Emits a top surface (`is_top == true`) or cave-ceiling underside
+/// (`is_top == false`) quad using either stepped or smooth corner heights and
+/// normals according to `config`.
+#[allow(clippy::too_many_arguments)]
+fn emit_horizontal_face<S: MeshSink + ?Sized>(
+    world: &TerrainWorld,
+    sink: &mut S,
+    column: (i32, i32),
+    bounds: [f32; 4],
+    y: f32,
+    material: MaterialId,
+    config: MeshingConfig,
+    is_top: bool,
+) {
+    let [x0, x1, z0, z1] = bounds;
+    match config.mode {
+        MeshExtractionMode::Stepped => {
+            if is_top {
+                sink.push_quad(
+                    [[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]],
+                    [0.0, 1.0, 0.0],
+                    material,
+                );
+            } else {
+                sink.push_quad(
+                    [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]],
+                    [0.0, -1.0, 0.0],
+                    material,
+                );
+            }
+        }
+        MeshExtractionMode::Smooth => {
+            let (cx, cz) = column;
+            let hs = smooth_quad_corner_heights(world, cx, cz, y, config.stitch_threshold, is_top);
+            let ns = smooth_quad_corner_normals(world, cx, cz, y, config.stitch_threshold, is_top);
+            if is_top {
+                sink.push_smooth_quad(
+                    [
+                        [x0, hs[0], z0],
+                        [x0, hs[1], z1],
+                        [x1, hs[2], z1],
+                        [x1, hs[3], z0],
+                    ],
+                    ns,
+                    material,
+                );
+            } else {
+                sink.push_smooth_quad(
+                    [
+                        [x0, hs[0], z0],
+                        [x1, hs[3], z0],
+                        [x1, hs[2], z1],
+                        [x0, hs[1], z1],
+                    ],
+                    [ns[0], ns[3], ns[2], ns[1]],
+                    material,
                 );
             }
         }
@@ -774,5 +836,84 @@ mod tests {
             assert!((v.normal[1] - expected[1]).abs() < 1e-5);
             assert!((v.normal[2] - expected[2]).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn smooth_mode_emits_sloped_top_quads_with_tilted_normals() {
+        let mut world = TerrainWorld::default();
+        for z in 0..5 {
+            for x in 0..5 {
+                #[allow(clippy::cast_precision_loss)]
+                let h = 3.0 + x as f32 * 0.6;
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::TOPSOIL);
+            }
+        }
+
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+        // Smooth top surface should have tilted normals (nx < -0.1, ny > 0.5).
+        let has_sloped_top = mesh
+            .vertices
+            .iter()
+            .any(|v| v.normal[0] < -0.1 && v.normal[1] > 0.5);
+        assert!(
+            has_sloped_top,
+            "expected smoothly tilted top surface normals"
+        );
+    }
+
+    #[test]
+    fn smooth_mode_matches_corner_heights_across_chunk_border() {
+        let mut world = TerrainWorld::default();
+        // Sloped terrain crossing chunk border between x=15 (chunk 0) and x=16 (chunk 1).
+        for z in 4..8 {
+            for x in 14..18 {
+                #[allow(clippy::cast_precision_loss)]
+                let h = 5.0 + (x - 14) as f32 * 0.5;
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::TOPSOIL);
+            }
+        }
+
+        let left = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+        let right = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(1, 0),
+            MeshingConfig::smooth(),
+        );
+
+        // Compare top-surface vertices lying on the shared border x = 16.0, z = 6.0.
+        let left_v = left
+            .vertices
+            .iter()
+            .find(|v| {
+                (v.position[0] - 16.0).abs() < 1e-4
+                    && (v.position[2] - 6.0).abs() < 1e-4
+                    && v.normal[1] > 0.5
+            })
+            .expect("left border vertex");
+        let right_v = right
+            .vertices
+            .iter()
+            .find(|v| {
+                (v.position[0] - 16.0).abs() < 1e-4
+                    && (v.position[2] - 6.0).abs() < 1e-4
+                    && v.normal[1] > 0.5
+            })
+            .expect("right border vertex");
+
+        assert!((left_v.position[1] - right_v.position[1]).abs() < 1e-4);
+        assert!((left_v.normal[0] - right_v.normal[0]).abs() < 1e-4);
+        assert!((left_v.normal[1] - right_v.normal[1]).abs() < 1e-4);
     }
 }
