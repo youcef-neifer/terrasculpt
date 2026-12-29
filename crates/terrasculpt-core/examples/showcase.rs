@@ -1,0 +1,655 @@
+//! Visual showcase & exporter for `terrasculpt-core`.
+//!
+//! Builds a 32x32 multi-strata terrain scene (mountain, terraced quarry pit,
+//! slumped sand dune, underground cavern, and sloped mine tunnel), extracts the
+//! surface mesh, and exports:
+//! - `terrasculpt_showcase.obj` + `terrasculpt_showcase.mtl` (Wavefront 3D mesh)
+//! - `terrasculpt_viewer.html` (self-contained interactive WebGL 3D viewer)
+//!
+//! Usage:
+//!   cargo run --example showcase
+//!   cargo run --example showcase -- --out-dir target/showcase
+
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use terrasculpt_core::{
+    CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MeshBuffer,
+    RaiseBrush, SlumpConfig, TerrainWorld, Vec3, extract_chunk_mesh_buffer, presets,
+    step_mechanics,
+};
+
+struct MaterialStyle {
+    name: &'static str,
+    rgb: [f32; 3],
+    hex: &'static str,
+}
+
+const STYLES: [MaterialStyle; 6] = [
+    MaterialStyle {
+        name: "topsoil",
+        rgb: [0.34, 0.56, 0.25],
+        hex: "#578f40",
+    },
+    MaterialStyle {
+        name: "sand",
+        rgb: [0.85, 0.76, 0.52],
+        hex: "#d9c285",
+    },
+    MaterialStyle {
+        name: "clay",
+        rgb: [0.68, 0.42, 0.28],
+        hex: "#ad6b47",
+    },
+    MaterialStyle {
+        name: "limestone",
+        rgb: [0.73, 0.71, 0.64],
+        hex: "#bab5a3",
+    },
+    MaterialStyle {
+        name: "granite",
+        rgb: [0.43, 0.45, 0.49],
+        hex: "#6e737d",
+    },
+    MaterialStyle {
+        name: "bedrock",
+        rgb: [0.18, 0.19, 0.22],
+        hex: "#2e3038",
+    },
+];
+
+fn main() {
+    let out_dir = parse_out_dir();
+    fs::create_dir_all(&out_dir).expect("failed to create output directory");
+
+    let (world, stats) = build_showcase_world();
+    let mesh = extract_all_chunks(&world);
+
+    let obj_path = out_dir.join("terrasculpt_showcase.obj");
+    let mtl_path = out_dir.join("terrasculpt_showcase.mtl");
+    let html_path = out_dir.join("terrasculpt_viewer.html");
+
+    write_mtl(&mtl_path);
+    write_obj(&obj_path, "terrasculpt_showcase.mtl", &mesh);
+    write_html_viewer(&html_path, &mesh, &stats);
+
+    println!("TerraSculpt showcase exported to {}:", out_dir.display());
+    println!(
+        "  - {} ({} vertices, {} triangles)",
+        obj_path.display(),
+        mesh.vertices.len(),
+        mesh.triangle_count()
+    );
+    println!("  - {}", mtl_path.display());
+    println!("  - {}", html_path.display());
+}
+
+fn parse_out_dir() -> PathBuf {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--out-dir"
+            && let Some(dir) = args.next()
+        {
+            return PathBuf::from(dir);
+        }
+    }
+    PathBuf::from("target/showcase")
+}
+
+struct ShowcaseStats {
+    chunks: usize,
+    excavated_volume: f32,
+    slumped_volume: f32,
+    collapsed_intervals: usize,
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
+    let mut world = TerrainWorld::default();
+
+    // 1. Base 32x32 (2x2 chunks) geological strata with gentle natural undulation.
+    for z in 0..32_i32 {
+        for x in 0..32_i32 {
+            let fx = x as f32;
+            let fz = z as f32;
+            let wave = (fx * 0.22).sin() * 0.8 + (fz * 0.19).cos() * 0.8;
+            let col = world.column_mut(x, z);
+            col.insert_material(0.0, 2.0, presets::BEDROCK);
+            col.insert_material(2.0, 9.0 + wave * 0.4, presets::GRANITE);
+            col.insert_material(9.0 + wave * 0.4, 13.0 + wave * 0.6, presets::LIMESTONE);
+            col.insert_material(13.0 + wave * 0.6, 15.0 + wave * 0.8, presets::CLAY);
+            col.insert_material(15.0 + wave * 0.8, 16.8 + wave, presets::TOPSOIL);
+        }
+    }
+
+    // 2. Raise a rocky mountain peak in the NW quadrant and top it with granite/topsoil.
+    let _ = world.apply_sculpt(&RaiseBrush {
+        center_x: 9.5,
+        center_z: 9.5,
+        radius: 8.5,
+        strength: 9.5,
+        material: presets::LIMESTONE,
+        falloff: Falloff::Smooth,
+    });
+    let _ = world.apply_sculpt(&RaiseBrush {
+        center_x: 9.5,
+        center_z: 9.5,
+        radius: 5.0,
+        strength: 4.5,
+        material: presets::GRANITE,
+        falloff: Falloff::Smooth,
+    });
+
+    // 3. Dig a deep terraced quarry pit in the SE quadrant exposing all strata.
+    let dig1 = world.apply_sculpt(&DigBrush {
+        center_x: 23.5,
+        center_z: 22.5,
+        radius: 6.5,
+        depth: 10.0,
+        falloff: Falloff::Smooth,
+        respect_hardness: true,
+    });
+    let dig2 = world.apply_sculpt(&DigBrush {
+        center_x: 23.5,
+        center_z: 22.5,
+        radius: 3.5,
+        depth: 14.0,
+        falloff: Falloff::Linear,
+        respect_hardness: true,
+    });
+
+    // 4. Carve an underground cavern beneath the mountain + sloped mine tunnel from the surface.
+    let cave = world.apply_sculpt(&CarveSphere {
+        center: Vec3::new(11.5, 9.5, 11.5),
+        radius: 4.2,
+        respect_hardness: true,
+    });
+    let tunnel = world.apply_sculpt(&CarveCapsule {
+        start: Vec3::new(19.5, 17.0, 12.5),
+        end: Vec3::new(11.5, 9.5, 11.5),
+        radius: 2.1,
+        respect_hardness: true,
+    });
+
+    // 5. Build a steep sand dune in the SW quadrant so slumping visibly relaxes it.
+    let _ = world.apply_sculpt(&RaiseBrush {
+        center_x: 9.5,
+        center_z: 24.5,
+        radius: 4.5,
+        strength: 7.5,
+        material: presets::SAND,
+        falloff: Falloff::Linear,
+    });
+
+    // 6. Run localized soil mechanics across all dirty chunks.
+    let dirty = world.take_dirty_chunks();
+    let mut events = Vec::new();
+    let report = step_mechanics(
+        &mut world,
+        &dirty,
+        SlumpConfig {
+            iterations: 8,
+            transfer_rate: 0.35,
+            min_transfer: 0.01,
+        },
+        CollapseConfig::default(),
+        &mut events,
+    );
+
+    let stats = ShowcaseStats {
+        chunks: world.chunk_count(),
+        excavated_volume: dig1.total_excavated_volume()
+            + dig2.total_excavated_volume()
+            + cave.total_excavated_volume()
+            + tunnel.total_excavated_volume(),
+        slumped_volume: report.slumped_volume,
+        collapsed_intervals: report.collapsed_intervals,
+    };
+
+    (world, stats)
+}
+
+fn extract_all_chunks(world: &TerrainWorld) -> MeshBuffer {
+    let mut combined = MeshBuffer::new();
+    let mut coords: Vec<ChunkCoord> = world.chunks().map(|(c, _)| c).collect();
+    coords.sort_unstable();
+
+    for coord in coords {
+        let part = extract_chunk_mesh_buffer(world, coord);
+        let Ok(base) = u32::try_from(combined.vertices.len()) else {
+            break;
+        };
+        combined.vertices.extend_from_slice(&part.vertices);
+        combined
+            .indices
+            .extend(part.indices.iter().map(|&idx| base + idx));
+    }
+    combined
+}
+
+fn write_mtl(path: &Path) {
+    let mut out = String::from("# TerraSculpt Material Library\n");
+    for style in &STYLES {
+        let [r, g, b] = style.rgb;
+        let _ = writeln!(out, "\nnewmtl {}", style.name);
+        let _ = writeln!(out, "Kd {r:.4} {g:.4} {b:.4}");
+        let _ = writeln!(out, "Ka {:.4} {:.4} {:.4}", r * 0.2, g * 0.2, b * 0.2);
+        let _ = writeln!(out, "Ks 0.0500 0.0500 0.0500");
+        let _ = writeln!(out, "Ns 16.0");
+    }
+    fs::write(path, out).expect("failed to write MTL file");
+}
+
+fn write_obj(path: &Path, mtl_filename: &str, mesh: &MeshBuffer) {
+    let mut out = String::with_capacity(mesh.vertices.len() * 48);
+    let _ = writeln!(out, "# TerraSculpt Showcase Mesh");
+    let _ = writeln!(out, "mtllib {mtl_filename}");
+
+    for v in &mesh.vertices {
+        let _ = writeln!(
+            out,
+            "v {:.4} {:.4} {:.4}",
+            v.position[0], v.position[1], v.position[2]
+        );
+    }
+    for v in &mesh.vertices {
+        let _ = writeln!(
+            out,
+            "vn {:.4} {:.4} {:.4}",
+            v.normal[0], v.normal[1], v.normal[2]
+        );
+    }
+
+    let mut current_mat: Option<u16> = None;
+    for &tri in mesh.indices.as_chunks::<3>().0 {
+        let mat_id = mesh.vertices[tri[0] as usize].material.raw();
+        if current_mat != Some(mat_id) {
+            let name = STYLES
+                .get(usize::from(mat_id))
+                .map_or("granite", |s| s.name);
+            let _ = writeln!(out, "usemtl {name}");
+            current_mat = Some(mat_id);
+        }
+        let a = tri[0] + 1;
+        let b = tri[1] + 1;
+        let c = tri[2] + 1;
+        let _ = writeln!(out, "f {a}//{a} {b}//{b} {c}//{c}");
+    }
+
+    fs::write(path, out).expect("failed to write OBJ file");
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
+    // Pack flat vertex attributes: [x, y, z, nx, ny, nz, r, g, b] per vertex.
+    let mut vdata = String::with_capacity(mesh.vertices.len() * 42);
+    for (i, v) in mesh.vertices.iter().enumerate() {
+        if i > 0 {
+            vdata.push(',');
+        }
+        let rgb = STYLES
+            .get(usize::from(v.material.raw()))
+            .map_or([0.5, 0.5, 0.5], |s| s.rgb);
+        let _ = write!(
+            vdata,
+            "{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3}",
+            v.position[0],
+            v.position[1],
+            v.position[2],
+            v.normal[0],
+            v.normal[1],
+            v.normal[2],
+            rgb[0],
+            rgb[1],
+            rgb[2]
+        );
+    }
+
+    let mut idata = String::with_capacity(mesh.indices.len() * 6);
+    for (i, &idx) in mesh.indices.iter().enumerate() {
+        if i > 0 {
+            idata.push(',');
+        }
+        let _ = write!(idata, "{idx}");
+    }
+
+    let mut legend_html = String::new();
+    for style in &STYLES {
+        let _ = write!(
+            legend_html,
+            r#"<div class="swatch"><span style="background:{}"></span>{}</div>"#,
+            style.hex, style.name
+        );
+    }
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TerraSculpt — Interactive 3D Showcase</title>
+<style>
+  :root {{
+    --bg: #0f131a;
+    --panel: rgba(20, 25, 34, 0.88);
+    --border: rgba(255, 255, 255, 0.12);
+    --text: #e8edf5;
+    --muted: #9aa6b8;
+    --accent: #56b6c2;
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  canvas {{ display: block; width: 100%; height: 100%; cursor: grab; }}
+  canvas:active {{ cursor: grabbing; }}
+  .hud {{
+    position: fixed; top: 14px; left: 14px; width: 290px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 14px 16px; backdrop-filter: blur(10px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }}
+  h1 {{ margin: 0 0 4px; font-size: 16px; letter-spacing: 0.02em; }}
+  .sub {{ font-size: 12px; color: var(--muted); margin-bottom: 12px; }}
+  .stats {{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+    font-size: 11px; margin-bottom: 12px;
+    padding: 8px; border-radius: 8px; background: rgba(255,255,255,0.04);
+  }}
+  .stats b {{ color: var(--accent); display: block; font-size: 13px; }}
+  .section-title {{
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--muted); margin: 10px 0 6px;
+  }}
+  .presets {{ display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }}
+  button {{
+    background: rgba(255,255,255,0.07); color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 8px; font-size: 12px; cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }}
+  button:hover {{ background: rgba(86,182,194,0.22); border-color: var(--accent); }}
+  .slider-row {{ display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 5px 0; }}
+  .slider-row label {{ width: 52px; color: var(--muted); }}
+  .slider-row input {{ flex: 1; accent-color: var(--accent); }}
+  .slider-row span {{ width: 32px; text-align: right; font-variant-numeric: tabular-nums; }}
+  .legend {{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px;
+    margin-top: 8px; font-size: 12px; text-transform: capitalize;
+  }}
+  .swatch {{ display: flex; align-items: center; gap: 6px; }}
+  .swatch span {{
+    width: 11px; height: 11px; border-radius: 3px;
+    border: 1px solid rgba(255,255,255,0.25); display: inline-block;
+  }}
+  .hint {{
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    background: var(--panel); border: 1px solid var(--border);
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; color: var(--muted);
+  }}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="hud">
+  <h1>TerraSculpt Showcase</h1>
+  <div class="sub">Real 2.5D Layered Interval Mesh (32&times;32 columns)</div>
+  <div class="stats">
+    <div><b>{verts}</b>Vertices</div>
+    <div><b>{tris}</b>Triangles</div>
+    <div><b>{chunks}</b>Chunks</div>
+    <div><b>{excavated:.0} m&sup3;</b>Excavated</div>
+    <div><b>{slumped:.1} m&sup3;</b>Sand Slumped</div>
+    <div><b>{collapsed}</b>Collapsed Spans</div>
+  </div>
+
+  <div class="section-title">Camera Views</div>
+  <div class="presets">
+    <button onclick="setView('overview')">Overview</button>
+    <button onclick="setView('cave')">Cave Slice</button>
+    <button onclick="setView('quarry')">Strata Quarry</button>
+    <button onclick="setView('sand')">Mountain &amp; Sand</button>
+  </div>
+
+  <div class="section-title">Cross-Section Cutaway</div>
+  <div class="slider-row">
+    <label for="clipX">X Slice</label>
+    <input id="clipX" type="range" min="1" max="33" step="0.5" value="33" />
+    <span id="clipXVal">33</span>
+  </div>
+  <div class="slider-row">
+    <label for="clipZ">Z Slice</label>
+    <input id="clipZ" type="range" min="1" max="33" step="0.5" value="33" />
+    <span id="clipZVal">33</span>
+  </div>
+
+  <div class="section-title">Materials</div>
+  <div class="legend">{legend_html}</div>
+</div>
+<div class="hint">Drag to orbit &bull; Scroll to zoom &bull; Use X/Z Slice sliders to inspect the underground cave &amp; tunnel</div>
+
+<script>
+const VDATA = new Float32Array([{vdata}]);
+const IDATA = new Uint32Array([{idata}]);
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+if (!gl) {{
+  document.body.innerHTML = '<p style="padding:24px">WebGL is required to view this 3D showcase.</p>';
+  throw new Error('WebGL unavailable');
+}}
+const isWebGL2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
+if (!isWebGL2 && !gl.getExtension('OES_element_index_uint')) {{
+  throw new Error('OES_element_index_uint required');
+}}
+
+const vsSrc = `
+  attribute vec3 aPos;
+  attribute vec3 aNorm;
+  attribute vec3 aCol;
+  uniform mat4 uMVP;
+  varying vec3 vPos;
+  varying vec3 vNorm;
+  varying vec3 vCol;
+  void main() {{
+    vPos = aPos;
+    vNorm = aNorm;
+    vCol = aCol;
+    gl_Position = uMVP * vec4(aPos, 1.0);
+  }}
+`;
+
+const fsSrc = `
+  precision mediump float;
+  uniform float uClipX;
+  uniform float uClipZ;
+  varying vec3 vPos;
+  varying vec3 vNorm;
+  varying vec3 vCol;
+  void main() {{
+    if (vPos.x > uClipX || vPos.z > uClipZ) discard;
+    vec3 n = normalize(vNorm);
+    vec3 sun = normalize(vec3(0.55, 0.82, 0.42));
+    float diff = max(dot(n, sun), 0.0);
+    float hemi = 0.5 + 0.5 * n.y;
+    // Slight warm cave bounce on undersides (-Y) so cave ceilings remain legible.
+    vec3 ambient = mix(vec3(0.18, 0.16, 0.15), vec3(0.32, 0.36, 0.42), hemi);
+    vec3 color = vCol * (ambient + diff * 0.78);
+    // Subtle height fog / contrast.
+    float shade = clamp(0.75 + vPos.y * 0.012, 0.72, 1.12);
+    gl_FragColor = vec4(color * shade, 1.0);
+  }}
+`;
+
+function compile(type, src) {{
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const vbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+gl.bufferData(gl.ARRAY_BUFFER, VDATA, gl.STATIC_DRAW);
+
+const ibo = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, IDATA, gl.STATIC_DRAW);
+
+const stride = 9 * 4;
+const aPos = gl.getAttribLocation(prog, 'aPos');
+const aNorm = gl.getAttribLocation(prog, 'aNorm');
+const aCol = gl.getAttribLocation(prog, 'aCol');
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, stride, 0);
+gl.enableVertexAttribArray(aNorm);
+gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, stride, 12);
+gl.enableVertexAttribArray(aCol);
+gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, stride, 24);
+
+const uMVP = gl.getUniformLocation(prog, 'uMVP');
+const uClipX = gl.getUniformLocation(prog, 'uClipX');
+const uClipZ = gl.getUniformLocation(prog, 'uClipZ');
+
+let yaw = 0.78, pitch = 0.52, dist = 48.0;
+let target = [16, 12, 16];
+const clipXEl = document.getElementById('clipX');
+const clipZEl = document.getElementById('clipZ');
+const clipXVal = document.getElementById('clipXVal');
+const clipZVal = document.getElementById('clipZVal');
+
+clipXEl.addEventListener('input', () => {{ clipXVal.textContent = clipXEl.value; draw(); }});
+clipZEl.addEventListener('input', () => {{ clipZVal.textContent = clipZEl.value; draw(); }});
+
+window.setView = function(name) {{
+  if (name === 'overview') {{
+    yaw = 0.78; pitch = 0.52; dist = 48; target = [16, 12, 16];
+    clipXEl.value = 33; clipZEl.value = 33;
+  }} else if (name === 'cave') {{
+    yaw = 0.35; pitch = 0.28; dist = 28; target = [13, 10, 12];
+    clipXEl.value = 33; clipZEl.value = 12.5;
+  }} else if (name === 'quarry') {{
+    yaw = 2.35; pitch = 0.62; dist = 26; target = [23, 10, 22];
+    clipXEl.value = 33; clipZEl.value = 33;
+  }} else if (name === 'sand') {{
+    yaw = -0.75; pitch = 0.48; dist = 34; target = [10, 14, 17];
+    clipXEl.value = 33; clipZEl.value = 33;
+  }}
+  clipXVal.textContent = clipXEl.value;
+  clipZVal.textContent = clipZEl.value;
+  draw();
+}};
+
+let dragging = false, lastX = 0, lastY = 0;
+canvas.addEventListener('pointerdown', e => {{ dragging = true; lastX = e.clientX; lastY = e.clientY; }});
+window.addEventListener('pointerup', () => {{ dragging = false; }});
+window.addEventListener('pointermove', e => {{
+  if (!dragging) return;
+  yaw -= (e.clientX - lastX) * 0.008;
+  pitch = Math.max(-1.2, Math.min(1.45, pitch + (e.clientY - lastY) * 0.008));
+  lastX = e.clientX; lastY = e.clientY;
+  draw();
+}});
+canvas.addEventListener('wheel', e => {{
+  e.preventDefault();
+  dist = Math.max(10, Math.min(110, dist * (1 + e.deltaY * 0.0012)));
+  draw();
+}}, {{ passive: false }});
+
+function perspective(fov, aspect, near, far) {{
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
+  return [
+    f / aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, (far + near) * nf, -1,
+    0, 0, 2 * far * near * nf, 0
+  ];
+}}
+
+function lookAt(eye, ctr, up) {{
+  const zx = eye[0]-ctr[0], zy = eye[1]-ctr[1], zz = eye[2]-ctr[2];
+  let zl = Math.hypot(zx, zy, zz);
+  const z0 = zx/zl, z1 = zy/zl, z2 = zz/zl;
+  let xx = up[1]*z2 - up[2]*z1, xy = up[2]*z0 - up[0]*z2, xz = up[0]*z1 - up[1]*z0;
+  let xl = Math.hypot(xx, xy, xz);
+  const x0 = xx/xl, x1 = xy/xl, x2 = xz/xl;
+  const y0 = z1*x2 - z2*x1, y1 = z2*x0 - z0*x2, y2 = z0*x1 - z1*x0;
+  return [
+    x0, y0, z0, 0,
+    x1, y1, z1, 0,
+    x2, y2, z2, 0,
+    -(x0*eye[0]+x1*eye[1]+x2*eye[2]),
+    -(y0*eye[0]+y1*eye[1]+y2*eye[2]),
+    -(z0*eye[0]+z1*eye[1]+z2*eye[2]),
+    1
+  ];
+}}
+
+function mul4(a, b) {{
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {{
+    for (let r = 0; r < 4; r++) {{
+      out[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+    }}
+  }}
+  return out;
+}}
+
+function resize() {{
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(canvas.clientWidth * dpr);
+  canvas.height = Math.floor(canvas.clientHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  draw();
+}}
+
+function draw() {{
+  gl.clearColor(0.06, 0.075, 0.10, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+
+  const eye = [
+    target[0] + dist * Math.cos(pitch) * Math.sin(yaw),
+    target[1] + dist * Math.sin(pitch),
+    target[2] + dist * Math.cos(pitch) * Math.cos(yaw),
+  ];
+  const proj = perspective(Math.PI / 4, canvas.width / Math.max(1, canvas.height), 0.2, 300);
+  const view = lookAt(eye, target, [0, 1, 0]);
+  const mvp = mul4(proj, view);
+
+  gl.uniformMatrix4fv(uMVP, false, mvp);
+  gl.uniform1f(uClipX, parseFloat(clipXEl.value));
+  gl.uniform1f(uClipZ, parseFloat(clipZEl.value));
+  gl.drawElements(gl.TRIANGLES, IDATA.length, gl.UNSIGNED_INT, 0);
+}}
+
+window.addEventListener('resize', resize);
+resize();
+</script>
+</body>
+</html>
+"#,
+        verts = mesh.vertices.len(),
+        tris = mesh.triangle_count(),
+        chunks = stats.chunks,
+        excavated = stats.excavated_volume,
+        slumped = stats.slumped_volume,
+        collapsed = stats.collapsed_intervals,
+        legend_html = legend_html,
+        vdata = vdata,
+        idata = idata,
+    );
+
+    fs::write(path, html).expect("failed to write HTML viewer");
+}
