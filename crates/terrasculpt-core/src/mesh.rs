@@ -10,6 +10,7 @@
 
 use crate::column::{ColumnStack, INTERVAL_EPSILON};
 use crate::material::MaterialId;
+use crate::math::fbm_2d;
 use crate::world::{CHUNK_SIZE, ChunkCoord, TerrainWorld};
 
 /// A single vertex in an extracted terrain surface mesh.
@@ -391,8 +392,17 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
             let (cx, cz) = column;
             let hs = smooth_quad_corner_heights(world, cx, cz, y, config.stitch_threshold, is_top);
             let ns = smooth_quad_corner_normals(world, cx, cz, y, config.stitch_threshold, is_top);
+            let (bm, bw) = smooth_quad_material_blends(
+                world,
+                cx,
+                cz,
+                material,
+                y,
+                config.stitch_threshold,
+                is_top,
+            );
             if is_top {
-                sink.push_smooth_quad(
+                sink.push_blended_quad(
                     [
                         [x0, hs[0], z0],
                         [x0, hs[1], z1],
@@ -401,9 +411,11 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
                     ],
                     ns,
                     material,
+                    bm,
+                    bw,
                 );
             } else {
-                sink.push_smooth_quad(
+                sink.push_blended_quad(
                     [
                         [x0, hs[0], z0],
                         [x1, hs[3], z0],
@@ -412,6 +424,8 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
                     ],
                     [ns[0], ns[3], ns[2], ns[1]],
                     material,
+                    [bm[0], bm[3], bm[2], bm[1]],
+                    [bw[0], bw[3], bw[2], bw[1]],
                 );
             }
             Some(hs)
@@ -864,6 +878,132 @@ fn closest_exposed_elevation(
     }
 
     best_y
+}
+
+/// Computes a non-uniform `(blend_material, blend_weight)` pair at grid corner
+/// `(vx, vz)` by sampling matching exposed materials across the 4 incident
+/// columns and perturbing the blend weight with deterministic 2D fBm noise.
+///
+/// Returns `(primary, 0.0)` when all matching incident columns share `primary`.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn sample_corner_material_blend(
+    world: &TerrainWorld,
+    vx: i32,
+    vz: i32,
+    primary: MaterialId,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> (MaterialId, f32) {
+    let threshold = stitch_threshold.max(0.0);
+    let mut total = 0u32;
+    let mut foreign: [(MaterialId, u32); 4] = [(primary, 0); 4];
+    let mut foreign_kinds = 0usize;
+
+    for (cx, cz) in [(vx - 1, vz - 1), (vx, vz - 1), (vx - 1, vz), (vx, vz)] {
+        let Some(col) = world.column(cx, cz) else {
+            continue;
+        };
+        let Some(mat) = closest_exposed_material(col, reference_y, threshold, is_top) else {
+            continue;
+        };
+        total += 1;
+        if mat != primary {
+            if let Some(slot) = foreign[..foreign_kinds].iter_mut().find(|(m, _)| *m == mat) {
+                slot.1 += 1;
+            } else if foreign_kinds < 4 {
+                foreign[foreign_kinds] = (mat, 1);
+                foreign_kinds += 1;
+            }
+        }
+    }
+
+    if total == 0 || foreign_kinds == 0 {
+        return (primary, 0.0);
+    }
+
+    // Pick the most frequent foreign material (tie-broken deterministically by MaterialId).
+    let (secondary, sec_count) = foreign[..foreign_kinds]
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .unwrap_or((primary, 0));
+
+    let base = sec_count as f32 / total as f32;
+    let noise = fbm_2d(vx as f32 * 0.45, vz as f32 * 0.45, 0x5453_4D42, 3);
+    let weight = (base + (noise - 0.5) * 0.55).clamp(0.05, 0.95);
+    (secondary, weight)
+}
+
+/// Returns the 4 `(blend_materials, blend_weights)` arrays matching the CCW
+/// quad vertex layout for column `(cx, cz)`.
+#[must_use]
+pub fn smooth_quad_material_blends(
+    world: &TerrainWorld,
+    cx: i32,
+    cz: i32,
+    primary: MaterialId,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> ([MaterialId; 4], [f32; 4]) {
+    let corners = [(cx, cz), (cx, cz + 1), (cx + 1, cz + 1), (cx + 1, cz)];
+    let mut mats = [primary; 4];
+    let mut weights = [0.0_f32; 4];
+    for (i, (vx, vz)) in corners.into_iter().enumerate() {
+        let (m, w) = sample_corner_material_blend(
+            world,
+            vx,
+            vz,
+            primary,
+            reference_y,
+            stitch_threshold,
+            is_top,
+        );
+        mats[i] = m;
+        weights[i] = w;
+    }
+    (mats, weights)
+}
+
+/// Finds the material of the exposed top (`is_top == true`) or underside
+/// (`is_top == false`) interval in `col` closest to `reference_y` within `threshold`.
+fn closest_exposed_material(
+    col: &ColumnStack,
+    reference_y: f32,
+    threshold: f32,
+    is_top: bool,
+) -> Option<MaterialId> {
+    let intervals = col.intervals();
+    let mut best_mat: Option<MaterialId> = None;
+    let mut best_diff = threshold;
+
+    for (idx, iv) in intervals.iter().enumerate() {
+        let candidate = if is_top {
+            let covered_above = intervals
+                .get(idx + 1)
+                .is_some_and(|next| (next.y_min - iv.y_max) <= INTERVAL_EPSILON);
+            if covered_above {
+                continue;
+            }
+            iv.y_max
+        } else {
+            let exposed_below = idx > 0 && (iv.y_min - intervals[idx - 1].y_max) > INTERVAL_EPSILON;
+            if !exposed_below {
+                continue;
+            }
+            iv.y_min
+        };
+
+        let diff = (candidate - reference_y).abs();
+        if diff <= best_diff {
+            best_diff = diff;
+            best_mat = Some(iv.material);
+        }
+    }
+
+    best_mat
 }
 
 #[cfg(test)]
@@ -1327,5 +1467,55 @@ mod tests {
         assert_eq!(buf.vertices[2].blend_material, presets::CLAY);
         assert!((buf.vertices[2].blend_weight - 1.0).abs() < 1e-5);
         assert!((buf.vertices[3].blend_weight - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn uniform_terrain_has_zero_material_blend_weight() {
+        let mut world = TerrainWorld::default();
+        for z in 0..4 {
+            for x in 0..4 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 5.0, presets::TOPSOIL);
+            }
+        }
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+        assert!(mesh.vertices.iter().all(|v| v.blend_weight.abs() < 1e-5));
+    }
+
+    #[test]
+    fn material_boundary_emits_non_uniform_blend_weights() {
+        let mut world = TerrainWorld::default();
+        for z in 0..8 {
+            for x in 0..4 {
+                let mat = if x < 2 {
+                    presets::TOPSOIL
+                } else {
+                    presets::SAND
+                };
+                world.column_mut(x, z).insert_material(0.0, 5.0, mat);
+            }
+        }
+
+        // Sample corners along the topsoil/sand boundary at x = 2 for z = 1..=6.
+        let mut weights = Vec::new();
+        for z in 1..=6 {
+            let (mat, w) =
+                sample_corner_material_blend(&world, 2, z, presets::TOPSOIL, 5.0, 2.5, true);
+            assert_eq!(mat, presets::SAND);
+            assert!(w > 0.0 && w < 1.0, "expected partial blend weight, got {w}");
+            weights.push(w);
+        }
+        // Noise perturbation should produce non-uniform weights along the straight boundary.
+        let min_w = weights.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_w = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (max_w - min_w) > 0.02,
+            "expected non-uniform blend variation along border: {weights:?}"
+        );
     }
 }
