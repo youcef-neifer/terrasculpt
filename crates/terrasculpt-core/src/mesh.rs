@@ -19,8 +19,12 @@ pub struct MeshVertex {
     pub position: [f32; 3],
     /// Outward-facing unit surface normal `[nx, ny, nz]`.
     pub normal: [f32; 3],
-    /// Dominant material identifier for this face.
+    /// Primary material identifier for this face.
     pub material: MaterialId,
+    /// Secondary material blended at this vertex across strata transitions.
+    pub blend_material: MaterialId,
+    /// Blend factor in `[0.0, 1.0]` weighting `blend_material` over `material`.
+    pub blend_weight: f32,
 }
 
 /// Abstract geometry sink allowing host engines to receive extracted quads
@@ -41,6 +45,22 @@ pub trait MeshSink {
         material: MaterialId,
     ) {
         self.push_quad(positions, normals[0], material);
+    }
+
+    /// Receives a counter-clockwise outward-facing quad (`v0, v1, v2, v3`)
+    /// with per-vertex normals and secondary material blend weights.
+    ///
+    /// Defaults to delegating to [`Self::push_smooth_quad`] ignoring blend weights.
+    fn push_blended_quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        normals: [[f32; 3]; 4],
+        material: MaterialId,
+        blend_materials: [MaterialId; 4],
+        blend_weights: [f32; 4],
+    ) {
+        let _ = (blend_materials, blend_weights);
+        self.push_smooth_quad(positions, normals, material);
     }
 }
 
@@ -93,14 +113,32 @@ impl MeshSink for MeshBuffer {
         normals: [[f32; 3]; 4],
         material: MaterialId,
     ) {
+        self.push_blended_quad(positions, normals, material, [material; 4], [0.0; 4]);
+    }
+
+    fn push_blended_quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        normals: [[f32; 3]; 4],
+        material: MaterialId,
+        blend_materials: [MaterialId; 4],
+        blend_weights: [f32; 4],
+    ) {
         let Ok(base) = u32::try_from(self.vertices.len()) else {
             return;
         };
-        for (position, normal) in positions.into_iter().zip(normals) {
+        for i in 0..4 {
+            let w = if blend_weights[i].is_finite() {
+                blend_weights[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             self.vertices.push(MeshVertex {
-                position,
-                normal,
+                position: positions[i],
+                normal: normals[i],
                 material,
+                blend_material: blend_materials[i],
+                blend_weight: w,
             });
         }
         self.indices
@@ -1264,5 +1302,30 @@ mod tests {
             !has_interior_fin,
             "multi-strata side fin inside smoothly bridged slope should be suppressed"
         );
+    }
+
+    #[test]
+    fn push_blended_quad_preserves_and_clamps_material_weights() {
+        let mut buf = MeshBuffer::new();
+        buf.push_blended_quad(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+            ],
+            [[0.0, 1.0, 0.0]; 4],
+            presets::TOPSOIL,
+            [presets::SAND, presets::SAND, presets::CLAY, presets::CLAY],
+            [-0.5, 0.35, 1.8, f32::NAN],
+        );
+
+        assert_eq!(buf.vertices.len(), 4);
+        assert_eq!(buf.vertices[0].blend_material, presets::SAND);
+        assert!((buf.vertices[0].blend_weight - 0.0).abs() < 1e-5);
+        assert!((buf.vertices[1].blend_weight - 0.35).abs() < 1e-5);
+        assert_eq!(buf.vertices[2].blend_material, presets::CLAY);
+        assert!((buf.vertices[2].blend_weight - 1.0).abs() < 1e-5);
+        assert!((buf.vertices[3].blend_weight - 0.0).abs() < 1e-5);
     }
 }
