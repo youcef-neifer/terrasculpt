@@ -17,8 +17,10 @@ pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
 pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
 pub use math::{Vec3, fbm_2d, value_noise_2d};
 pub use mechanics::{
-    CollapseConfig, CollapseEvent, MechanicsHook, MechanicsReport, NoopMechanicsHook, SlumpConfig,
-    relax_slumping, resolve_overhang_collapse, step_mechanics,
+    CollapseConfig, CollapseEvent, MechanicsHook, MechanicsReport, MoistureField,
+    NoopMechanicsHook, SlumpConfig, UniformMoisture, WaterTableMoisture, relax_slumping,
+    relax_slumping_with_moisture, resolve_overhang_collapse,
+    resolve_overhang_collapse_with_moisture, step_mechanics, step_mechanics_with_moisture,
 };
 pub use mesh::{
     MeshBuffer, MeshExtractionMode, MeshSink, MeshVertex, MeshingConfig, extract_chunk_mesh,

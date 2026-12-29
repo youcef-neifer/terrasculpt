@@ -95,6 +95,70 @@ impl Default for CollapseConfig {
     }
 }
 
+/// Abstract spatial moisture field sampled by localized earth mechanics.
+///
+/// Returned moisture values are normalized in `[0.0, 1.0]`, where `0.0` is dry,
+/// `0.5` is moderately damp, and `1.0` is fully water-saturated.
+pub trait MoistureField {
+    /// Samples normalized ground moisture at world-space coordinate `(x, y, z)`.
+    fn sample(&self, x: f32, y: f32, z: f32) -> f32;
+}
+
+/// Spatially constant [`MoistureField`] returning a single moisture level
+/// everywhere.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UniformMoisture(pub f32);
+
+impl UniformMoisture {
+    /// Completely dry moisture field (`0.0`).
+    pub const DRY: Self = Self(0.0);
+}
+
+impl Default for UniformMoisture {
+    fn default() -> Self {
+        Self::DRY
+    }
+}
+
+impl MoistureField for UniformMoisture {
+    fn sample(&self, _x: f32, _y: f32, _z: f32) -> f32 {
+        if self.0.is_finite() {
+            self.0.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Elevation-driven [`MoistureField`] modeling a horizontal groundwater table.
+///
+/// Elevations at or below `water_level` are fully saturated (`1.0`); moisture
+/// tapers linearly from `1.0` down to `0.0` across `capillary_height` above
+/// `water_level`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaterTableMoisture {
+    /// World-space elevation of the water table.
+    pub water_level: f32,
+    /// Height of the capillary fringe above `water_level` where soil stays damp.
+    pub capillary_height: f32,
+}
+
+impl MoistureField for WaterTableMoisture {
+    fn sample(&self, _x: f32, y: f32, _z: f32) -> f32 {
+        if !y.is_finite() || !self.water_level.is_finite() {
+            return 0.0;
+        }
+        if y <= self.water_level {
+            return 1.0;
+        }
+        let cap = self.capillary_height.max(0.0);
+        if cap <= INTERVAL_EPSILON {
+            return 0.0;
+        }
+        (1.0 - (y - self.water_level) / cap).clamp(0.0, 1.0)
+    }
+}
+
 /// Summary returned by [`step_mechanics`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MechanicsReport {
@@ -107,7 +171,7 @@ pub struct MechanicsReport {
 }
 
 /// Runs localized overhang collapse followed by angle-of-repose slumping on
-/// `chunks` (typically from [`TerrainWorld::take_dirty_chunks`]).
+/// `chunks` in dry conditions.
 pub fn step_mechanics<H: MechanicsHook + ?Sized>(
     world: &mut TerrainWorld,
     chunks: &[ChunkCoord],
@@ -115,9 +179,22 @@ pub fn step_mechanics<H: MechanicsHook + ?Sized>(
     collapse: CollapseConfig,
     hook: &mut H,
 ) -> MechanicsReport {
+    step_mechanics_with_moisture(world, chunks, slump, collapse, &UniformMoisture::DRY, hook)
+}
+
+/// Runs localized overhang collapse followed by angle-of-repose slumping on
+/// `chunks`, consulting `moisture` for material cohesion and angle of repose.
+pub fn step_mechanics_with_moisture<H: MechanicsHook + ?Sized, M: MoistureField + ?Sized>(
+    world: &mut TerrainWorld,
+    chunks: &[ChunkCoord],
+    slump: SlumpConfig,
+    collapse: CollapseConfig,
+    moisture: &M,
+    hook: &mut H,
+) -> MechanicsReport {
     let (collapsed_intervals, collapsed_volume) =
-        resolve_overhang_collapse(world, chunks, collapse, hook);
-    let slumped_volume = relax_slumping(world, chunks, slump);
+        resolve_overhang_collapse_with_moisture(world, chunks, collapse, moisture, hook);
+    let slumped_volume = relax_slumping_with_moisture(world, chunks, slump, moisture);
     MechanicsReport {
         slumped_volume,
         collapsed_intervals,
@@ -126,11 +203,22 @@ pub fn step_mechanics<H: MechanicsHook + ?Sized>(
 }
 
 /// Performs localized angle-of-repose thermal relaxation over columns in
-/// `chunks`, transferring loose surface material to lower 4-neighbors while
-/// conserving total volume.
+/// `chunks` in dry conditions, conserving total volume.
+pub fn relax_slumping(world: &mut TerrainWorld, chunks: &[ChunkCoord], config: SlumpConfig) -> f32 {
+    relax_slumping_with_moisture(world, chunks, config, &UniformMoisture::DRY)
+}
+
+/// Performs localized angle-of-repose thermal relaxation over columns in
+/// `chunks` using `moisture` to modulate each material's effective repose angle.
 ///
 /// Returns the total volume redistributed across all iterations.
-pub fn relax_slumping(world: &mut TerrainWorld, chunks: &[ChunkCoord], config: SlumpConfig) -> f32 {
+#[allow(clippy::cast_precision_loss)]
+pub fn relax_slumping_with_moisture<M: MoistureField + ?Sized>(
+    world: &mut TerrainWorld,
+    chunks: &[ChunkCoord],
+    config: SlumpConfig,
+    moisture: &M,
+) -> f32 {
     if chunks.is_empty() || config.iterations == 0 {
         return 0.0;
     }
@@ -162,7 +250,12 @@ pub fn relax_slumping(world: &mut TerrainWorld, chunks: &[ChunkCoord], config: S
             let Some(props) = world.materials().get(top_iv.material) else {
                 continue;
             };
-            let slope_tan = props.max_slope_tan();
+            let m = moisture.sample(
+                (cx as f32 + 0.5) * cell,
+                top_iv.y_max,
+                (cz as f32 + 0.5) * cell,
+            );
+            let slope_tan = props.effective_max_slope_tan(m);
             if !slope_tan.is_finite() {
                 continue;
             }
@@ -245,14 +338,33 @@ struct NodeKey {
 }
 
 /// Checks structural support for all suspended intervals (cave ceilings,
-/// overhangs, and detached islands) within `chunks` and collapses any span
-/// whose distance from a grounded support exceeds its material's cohesion limit.
+/// overhangs, and detached islands) within `chunks` in dry conditions and
+/// collapses any span whose distance from a grounded support exceeds its
+/// material's cohesion limit.
 ///
 /// Returns `(collapsed_intervals, collapsed_volume)`.
 pub fn resolve_overhang_collapse<H: MechanicsHook + ?Sized>(
     world: &mut TerrainWorld,
     chunks: &[ChunkCoord],
     config: CollapseConfig,
+    hook: &mut H,
+) -> (usize, f32) {
+    resolve_overhang_collapse_with_moisture(world, chunks, config, &UniformMoisture::DRY, hook)
+}
+
+/// Checks structural support for all suspended intervals within `chunks` using
+/// `moisture` to modulate each material's effective cohesion, collapsing any
+/// span whose distance from a grounded support exceeds its cohesion limit.
+///
+/// Returns `(collapsed_intervals, collapsed_volume)`.
+pub fn resolve_overhang_collapse_with_moisture<
+    H: MechanicsHook + ?Sized,
+    M: MoistureField + ?Sized,
+>(
+    world: &mut TerrainWorld,
+    chunks: &[ChunkCoord],
+    config: CollapseConfig,
+    moisture: &M,
     hook: &mut H,
 ) -> (usize, f32) {
     if chunks.is_empty() {
@@ -309,6 +421,7 @@ pub fn resolve_overhang_collapse<H: MechanicsHook + ?Sized>(
         &intervals_map,
         &dist_map,
         config.max_cohesion_span,
+        moisture,
     );
 
     let mut collapsed_intervals = 0usize;
@@ -350,16 +463,19 @@ pub fn resolve_overhang_collapse<H: MechanicsHook + ?Sized>(
     (collapsed_intervals, collapsed_volume)
 }
 
-/// Identifies intervals in `target_set` that exceed their material's cohesion
-/// reach without resting on a stable lower interval in the same column.
-fn collect_unsupported_intervals(
+/// Identifies intervals in `target_set` that exceed their material's effective
+/// cohesion reach without resting on a stable lower interval in the same column.
+#[allow(clippy::cast_precision_loss)]
+fn collect_unsupported_intervals<M: MoistureField + ?Sized>(
     world: &TerrainWorld,
     columns: &[(i32, i32)],
     target_set: &HashSet<ChunkCoord>,
     intervals_map: &HashMap<(i32, i32), Vec<Interval>>,
     dist_map: &HashMap<NodeKey, usize>,
     max_cohesion_span: usize,
+    moisture: &M,
 ) -> Vec<(i32, i32, Interval)> {
+    let cell = world.cell_size();
     let mut to_collapse = Vec::new();
     for &(cx, cz) in columns {
         let (chunk_coord, _, _) = TerrainWorld::column_to_chunk(cx, cz);
@@ -369,6 +485,8 @@ fn collect_unsupported_intervals(
         let Some(ivs) = intervals_map.get(&(cx, cz)) else {
             continue;
         };
+        let wx = (cx as f32 + 0.5) * cell;
+        let wz = (cz as f32 + 0.5) * cell;
         let mut lower_stable = false;
         for (idx, &iv) in ivs.iter().enumerate() {
             let touching_below = idx > 0 && (iv.y_min - ivs[idx - 1].y_max) <= INTERVAL_EPSILON;
@@ -383,10 +501,11 @@ fn collect_unsupported_intervals(
                 lower_stable = true;
                 continue;
             }
+            let m = moisture.sample(wx, f32::midpoint(iv.y_min, iv.y_max), wz);
             let cohesion = world
                 .materials()
                 .get(iv.material)
-                .map_or(0.0, |m| m.cohesion);
+                .map_or(0.0, |mat| mat.effective_cohesion(m));
             let max_span = max_supported_span(cohesion, max_cohesion_span);
             if support_dist > max_span {
                 to_collapse.push((cx, cz, iv));
@@ -709,5 +828,87 @@ mod tests {
             Some(presets::TOPSOIL)
         );
         assert_eq!(world.column(8, 8).unwrap().air_gaps(), vec![(3.0, 7.0)]);
+    }
+
+    #[test]
+    fn damp_sand_tower_stays_steeper_than_dry_sand() {
+        let build = || {
+            let mut w = TerrainWorld::default();
+            for z in 0..16 {
+                for x in 0..16 {
+                    w.column_mut(x, z).insert_material(0.0, 2.0, presets::SAND);
+                }
+            }
+            w.column_mut(8, 8).raise_top(8.0, presets::SAND);
+            let dirty = w.take_dirty_chunks();
+            (w, dirty)
+        };
+
+        let (mut dry_world, dry_dirty) = build();
+        let (mut damp_world, damp_dirty) = build();
+        let cfg = SlumpConfig {
+            iterations: 16,
+            transfer_rate: 0.4,
+            min_transfer: 0.005,
+        };
+
+        let _ =
+            relax_slumping_with_moisture(&mut dry_world, &dry_dirty, cfg, &UniformMoisture::DRY);
+        let _ =
+            relax_slumping_with_moisture(&mut damp_world, &damp_dirty, cfg, &UniformMoisture(0.5));
+
+        let dry_peak = dry_world.column(8, 8).unwrap().top_height().unwrap();
+        let damp_peak = damp_world.column(8, 8).unwrap().top_height().unwrap();
+        assert!(
+            damp_peak > dry_peak,
+            "damp sand should hold a steeper peak: damp={damp_peak}, dry={dry_peak}"
+        );
+    }
+
+    #[test]
+    fn water_table_moisture_weakens_saturated_clay_arch() {
+        let build = || {
+            let mut w = TerrainWorld::default();
+            for z in 0..16 {
+                for x in 0..16 {
+                    w.column_mut(x, z).insert_material(0.0, 10.0, presets::CLAY);
+                }
+            }
+            // Carve a 5x5 clay chamber (center support_dist = 3: holds when dry, collapses when wet).
+            for z in 6..=10 {
+                for x in 6..=10 {
+                    let _ = w.column_mut(x, z).carve_range(2.0, 6.0);
+                }
+            }
+            let dirty = w.take_dirty_chunks();
+            (w, dirty)
+        };
+
+        let (mut dry_world, dry_dirty) = build();
+        let (mut wet_world, wet_dirty) = build();
+        let mut dry_events = Vec::new();
+        let mut wet_events = Vec::new();
+
+        let (dry_collapsed, _) = resolve_overhang_collapse_with_moisture(
+            &mut dry_world,
+            &dry_dirty,
+            CollapseConfig::default(),
+            &UniformMoisture::DRY,
+            &mut dry_events,
+        );
+        let water_table = WaterTableMoisture {
+            water_level: 12.0,
+            capillary_height: 3.0,
+        };
+        let (wet_collapsed, _) = resolve_overhang_collapse_with_moisture(
+            &mut wet_world,
+            &wet_dirty,
+            CollapseConfig::default(),
+            &water_table,
+            &mut wet_events,
+        );
+
+        assert_eq!(dry_collapsed, 0, "dry clay arch should hold");
+        assert!(wet_collapsed > 0, "saturated clay arch should collapse");
     }
 }
