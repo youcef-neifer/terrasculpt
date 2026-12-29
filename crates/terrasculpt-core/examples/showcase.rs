@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MeshBuffer,
-    RaiseBrush, SlumpConfig, TerrainWorld, Vec3, extract_chunk_mesh_buffer, presets,
-    step_mechanics,
+    MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3,
+    extract_chunk_mesh_buffer_with_config, presets, step_mechanics,
 };
 
 struct MaterialStyle {
@@ -216,8 +216,9 @@ fn extract_all_chunks(world: &TerrainWorld) -> MeshBuffer {
     let mut coords: Vec<ChunkCoord> = world.chunks().map(|(c, _)| c).collect();
     coords.sort_unstable();
 
+    let config = MeshingConfig::smooth();
     for coord in coords {
-        let part = extract_chunk_mesh_buffer(world, coord);
+        let part = extract_chunk_mesh_buffer_with_config(world, coord, config);
         let Ok(base) = u32::try_from(combined.vertices.len()) else {
             break;
         };
@@ -330,6 +331,7 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23141922'/><path d='M4 24L13 10l6 8 4-5 5 11z' fill='%2356b6c2'/></svg>" />
 <title>TerraSculpt — Interactive 3D Showcase</title>
 <style>
   :root {{
@@ -522,8 +524,8 @@ const uMVP = gl.getUniformLocation(prog, 'uMVP');
 const uClipX = gl.getUniformLocation(prog, 'uClipX');
 const uClipZ = gl.getUniformLocation(prog, 'uClipZ');
 
-let yaw = 0.78, pitch = 0.52, dist = 48.0;
-let target = [16, 12, 16];
+let yaw = 0.78, pitch = 0.50, dist = 56.0;
+let target = [16, 13, 16];
 const clipXEl = document.getElementById('clipX');
 const clipZEl = document.getElementById('clipZ');
 const clipXVal = document.getElementById('clipXVal');
@@ -534,16 +536,16 @@ clipZEl.addEventListener('input', () => {{ clipZVal.textContent = clipZEl.value;
 
 window.setView = function(name) {{
   if (name === 'overview') {{
-    yaw = 0.78; pitch = 0.52; dist = 48; target = [16, 12, 16];
+    yaw = 0.78; pitch = 0.50; dist = 56; target = [16, 13, 16];
     clipXEl.value = 33; clipZEl.value = 33;
   }} else if (name === 'cave') {{
-    yaw = 0.35; pitch = 0.28; dist = 28; target = [13, 10, 12];
+    yaw = 0.35; pitch = 0.26; dist = 38; target = [14, 12, 12];
     clipXEl.value = 33; clipZEl.value = 12.5;
   }} else if (name === 'quarry') {{
-    yaw = 2.35; pitch = 0.62; dist = 26; target = [23, 10, 22];
+    yaw = 2.35; pitch = 0.62; dist = 28; target = [23, 11, 22];
     clipXEl.value = 33; clipZEl.value = 33;
   }} else if (name === 'sand') {{
-    yaw = -0.75; pitch = 0.48; dist = 34; target = [10, 14, 17];
+    yaw = -0.75; pitch = 0.48; dist = 38; target = [10, 14, 17];
     clipXEl.value = 33; clipZEl.value = 33;
   }}
   clipXVal.textContent = clipXEl.value;
