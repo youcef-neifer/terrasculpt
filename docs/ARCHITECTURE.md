@@ -64,23 +64,29 @@ Rather than storing a dense 3D grid of voxels or limiting the world to a single-
 Each `MaterialId` maps to physical properties in `MaterialRegistry`:
 - **`hardness` (dig resistance):** Scales how much material a dig/mine operation removes per pass (soft soil excavates rapidly; granite resists).
 - **`cohesion`:** Determines how wide an unsupported span (cave ceiling or cliff overhang) can remain stable before collapsing.
-- **`angle_of_repose`:** Maximum stable slope angle for loose materials (e.g., ~34° for dry sand, steeper for wet clay, ~90° for solid rock).
+- **`angle_of_repose`:** Maximum stable slope angle for loose materials (e.g., ~34° for dry sand, steeper for damp sand or clay, ~90° for solid rock).
 - **`density`:** Used for mass conservation and debris metadata.
+- **`porosity` & `wet_cohesion_delta`:** Moisture-response profile powering `effective_cohesion(moisture)`, `effective_repose_deg(moisture)`, and `effective_max_slope_tan(moisture)`. Porous granular materials (e.g., damp sand) gain capillary cohesion at moderate moisture before weakening when saturated, whereas cohesive clays soften monotonically when waterlogged and solid rock stays unaffected.
 
 ### 3.3 Sculpting & CSG Operations
 Sculpting tools operate through an abstract `SculptOp` interface:
-- **Surface ops:** `Raise`, `Dig`, `Flatten`, `Smooth`, `Deposit` (adding material onto the top surface or floor).
+- **Surface ops:** `RaiseBrush`, `DigBrush`, `FlattenBrush`, `SmoothBrush`, `DepositBrush` (adding material onto the top surface or cave floor).
 - **Volumetric/CSG ops:** `CarveSphere`, `CarveCapsule` (for continuous mine shafts and tunnels).
-- **Mass conservation:** Excavation operations can return the removed material volume per `MaterialId` so callers can deposit that earth elsewhere to build mounds or mountains.
+- **Mass conservation:** Excavation operations return removed material volume per `MaterialId` so callers can deposit that earth elsewhere to build mounds or mountains.
 
 ### 3.4 Localized Multiscale Soil Dynamics & Destructibility
 Inspired by multiscale earthmoving models, physical relaxation runs **only in the local dirty neighborhood** of recent edits:
-1. **Slumping (thermal / angle-of-repose relaxation):** Loose surface intervals exceeding their material's `angle_of_repose` transfer material to lower neighboring columns.
-2. **Overhang stability & collapse:** Carved ceilings and overhangs whose unsupported span exceeds their material's `cohesion` threshold detach from the column stack and emit structured `CollapseEvent` records through an abstract callback/event stream—allowing host engines to spawn debris or rigid bodies without coupling `terrasculpt-core` to any physics engine.
+1. **Slumping (thermal / angle-of-repose relaxation):** Loose surface intervals exceeding their material's effective repose angle transfer material to lower neighboring columns while conserving total volume.
+2. **Overhang stability, collapse & talus cones:** Carved ceilings and overhangs whose unsupported span exceeds their material's effective cohesion threshold detach from the column stack and emit structured `CollapseEvent` records through an abstract `MechanicsHook` callback—allowing host engines to spawn debris or rigid bodies without coupling `terrasculpt-core` to any physics engine. When `CollapseConfig::settle_as_rubble` is enabled, collapsed volume disperses across the impact column and lower 4-connected neighbors (`CollapseConfig::rubble_spread`) into natural talus cones while respecting neighbor headroom and conserving 100% of total volume.
+3. **Abstract moisture coupling (`MoistureField`):** Callers can supply any spatial moisture source (rainfall maps, rivers, groundwater) via `MoistureField::sample(x, y, z) -> f32` (with built-in `UniformMoisture` and `WaterTableMoisture`) to `relax_slumping_with_moisture`, `resolve_overhang_collapse_with_moisture`, and `step_mechanics_with_moisture`. Default dry entry points delegate to `UniformMoisture::DRY`.
 
 ### 3.5 Engine-Agnostic Surface Extraction & Queries
-- **`MeshSink` / `MeshBuffer`:** Outputs standard indexed triangle buffers (`positions`, `normals`, `material_ids`, `material_weights`, `indices`) per dirty chunk.
-- **Spatial queries:** `sample_material(x, y, z)`, `is_solid(x, y, z)`, `surface_height(x, z)`, and `raycast(origin, dir, max_dist)` for interactive brush targeting and collision integration.
+- **`MeshSink` / `MeshBuffer`:** Outputs standard indexed triangle buffers (`MeshVertex` with `position`, `normal`, `material`, `secondary_material`, `material_blend`, plus triangle `indices`) per dirty chunk.
+- **Extraction modes (`MeshingConfig`):**
+  - `MeshExtractionMode::Smooth` (default): Connected-component corner height clustering across neighboring columns (preserving sharp cliff discontinuities and cave ceilings), smooth area-weighted per-vertex normals, and multi-strata slope fin suppression.
+  - `MeshExtractionMode::Blocky`: Direct flat-topped column faces for debugging or stylized rendering.
+- **Non-uniform material blending:** Deterministic 2D value noise and multi-octave fBm (`math::value_noise_2d`, `math::fbm_2d`) modulate per-corner secondary material weights so transitions between adjacent strata follow organic, irregular boundaries without per-column sawtooth artifacts.
+- **Spatial queries:** `sample_material(x, y, z)`, `is_solid(x, y, z)`, `surface_height(x, z)`, `aabb_intersects_solid(min, max)`, and `raycast(origin, dir, max_dist)` for interactive brush targeting and collision integration.
 
 ---
 
@@ -93,9 +99,17 @@ terrasculpt/
 ├── Cargo.toml
 ├── docs/
 │   └── ARCHITECTURE.md
+├── include/
+│   ├── terrasculpt.h       # Stable C ABI header
+│   └── terrasculpt.hpp     # Header-only C++17 RAII wrapper
+├── examples/
+│   └── cpp/
+│       └── smoke_test.cpp  # End-to-end C++17 integration smoke test
 └── crates/
     ├── terrasculpt-core/   # Pure Rust core library (no GPU/renderer deps)
-    └── terrasculpt-ffi/    # C ABI (terrasculpt.h via cbindgen) + C++ wrapper (terrasculpt.hpp)
+    │   └── examples/
+    │       └── showcase.rs # Generates .obj/.mtl + interactive WebGL viewer
+    └── terrasculpt-ffi/    # C ABI cdylib/staticlib crate
 ```
 
 ---

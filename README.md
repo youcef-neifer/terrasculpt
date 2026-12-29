@@ -15,13 +15,34 @@ Traditional terrain tools often make basic ground shaping—raising hills, carvi
 
 ## Architecture
 
-TerraSculpt uses a **Layered Material Stack (2.5D interval)** representation in a pure Rust core (`terrasculpt-core`) with a C ABI and C++ header wrapper (`terrasculpt-ffi`). This enables caves, tunnels, overhangs, mountains, geological strata, and localized destructibility without the memory overhead of dense 3D voxel grids.
+TerraSculpt uses a **Layered Material Stack (2.5D interval)** representation in a pure Rust core (`terrasculpt-core`) with a C ABI and header-only C++17 wrapper (`terrasculpt-ffi`). This enables caves, tunnels, overhangs, mountains, geological strata, and localized destructibility without the memory overhead of dense 3D voxel grids.
+
+### Key Capabilities
+
+- **Sculpting & mining brushes:** `RaiseBrush`, `DigBrush`, `FlattenBrush`, `SmoothBrush`, `DepositBrush`, `CarveSphere`, and `CarveCapsule` with hardness resistance and mass conservation.
+- **Moisture-aware soil mechanics:** Localized angle-of-repose slumping, overhang structural collapse with talus cone rubble dispersion, and an abstract `MoistureField` trait (`UniformMoisture`, `WaterTableMoisture`).
+- **Smooth organic meshing & non-uniform material blending:** `MeshExtractionMode::Smooth` with connected-component corner height clustering, smooth per-vertex normals, multi-strata slope fin suppression, and deterministic fBm-modulated secondary material blend weights.
+- **Engine-agnostic integration:** Zero renderer/physics dependencies in `terrasculpt-core`, plus C (`include/terrasculpt.h`) and C++17 RAII (`include/terrasculpt.hpp`) bindings.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical specification.
 
+## Quick Start
+
+```bash
+# Run formatting, lints, and unit tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Generate the 3D terrain showcase (.obj/.mtl + interactive WebGL viewer)
+cargo run -p terrasculpt-core --example showcase -- target/showcase
+```
+
+Open `target/showcase/terrasculpt_viewer.html` in a browser (or serve `target/showcase` over HTTP) to inspect the terrain with orbit/zoom controls and X/Z cutaway slice sliders.
+
 ## Project Status
 
-TerraSculpt is in active early development. Milestones and tasks are tracked iteratively via [GitHub Issues](https://github.com/youcef-neifer/terrasculpt/issues).
+TerraSculpt is in active development. Milestones and tasks are tracked iteratively via [GitHub Issues](https://github.com/youcef-neifer/terrasculpt/issues).
 
 ## Contributing
 
