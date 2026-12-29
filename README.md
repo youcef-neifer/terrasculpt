@@ -13,9 +13,15 @@ Traditional terrain tools often make basic ground shaping—raising hills, carvi
 - **Clean, open architecture** — modular design built for contributors and experimentation.
 - **CPU-friendly workflows** — accessible development and rendering without requiring specialized GPU hardware.
 
+## Architecture
+
+TerraSculpt uses a **Layered Material Stack (2.5D interval)** representation in a pure Rust core (`terrasculpt-core`) with a C ABI and C++ header wrapper (`terrasculpt-ffi`). This enables caves, tunnels, overhangs, mountains, geological strata, and localized destructibility without the memory overhead of dense 3D voxel grids.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical specification.
+
 ## Project Status
 
-TerraSculpt is in its early foundation stage. Core architecture and implementation milestones are being tracked via [GitHub Issues](https://github.com/youcef-neifer/terrasculpt/issues).
+TerraSculpt is in active early development. Milestones and tasks are tracked iteratively via [GitHub Issues](https://github.com/youcef-neifer/terrasculpt/issues).
 
 ## Contributing
 
