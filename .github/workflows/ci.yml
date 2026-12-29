@@ -77,6 +77,13 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Run showcase visual exporter
+        run: |
+          cargo run --example showcase -- --out-dir target/showcase
+          test -s target/showcase/terrasculpt_showcase.obj
+          test -s target/showcase/terrasculpt_showcase.mtl
+          test -s target/showcase/terrasculpt_viewer.html
+
       - name: Build and run C++ FFI smoke test
         run: |
           cargo build --release -p terrasculpt-ffi
