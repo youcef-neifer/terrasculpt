@@ -1,0 +1,18 @@
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Build & temporary artifacts
+build/
+dist/
+out/
+*.log
+.env
+.env.local

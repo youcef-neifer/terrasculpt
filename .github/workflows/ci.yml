@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-hygiene:
+    name: Repository Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify required open-source files
+        run: |
+          for file in LICENSE README.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md; do
+            if [ ! -s "$file" ]; then
+              echo "Missing or empty required file: $file"
+              exit 1
+            fi
+          done
+
+      - name: Check for unresolved merge conflict markers
+        run: |
+          if git grep -nE '^(<<<<<<<|=======|>>>>>>>)' -- . ':!.github/workflows/ci.yml'; then
+            echo "Found unresolved merge conflict markers."
+            exit 1
+          fi
+
+      - name: Validate YAML files
+        run: |
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 - <<'EOF'
+          import pathlib, sys, yaml
+
+          errors = 0
+          for path in sorted(pathlib.Path(".github").rglob("*.yml")):
+              try:
+                  with path.open("r", encoding="utf-8") as f:
+                      yaml.safe_load(f)
+                  print(f"OK: {path}")
+              except Exception as exc:
+                  print(f"INVALID YAML in {path}: {exc}", file=sys.stderr)
+                  errors += 1
+
+          sys.exit(1 if errors else 0)
+          EOF
