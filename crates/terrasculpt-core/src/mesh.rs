@@ -273,6 +273,7 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                 };
 
                 // 3. Exposed side faces against each 4-connected neighbor.
+                let span_bounds = contiguous_span_bounds(intervals, idx);
                 emit_column_side_faces(
                     world,
                     sink,
@@ -280,6 +281,7 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                     bounds,
                     iv.y_min,
                     iv.y_max,
+                    span_bounds,
                     iv.material,
                     [
                         neighbor_neg_x,
@@ -295,6 +297,22 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
             }
         }
     }
+}
+
+/// Returns `(span_bot, span_top, has_air_below)` for the contiguous solid
+/// vertical span containing `intervals[idx]`.
+fn contiguous_span_bounds(intervals: &[crate::column::Interval], idx: usize) -> (f32, f32, bool) {
+    let mut lo = idx;
+    while lo > 0 && (intervals[lo].y_min - intervals[lo - 1].y_max) <= INTERVAL_EPSILON {
+        lo -= 1;
+    }
+    let mut hi = idx;
+    while hi + 1 < intervals.len()
+        && (intervals[hi + 1].y_min - intervals[hi].y_max) <= INTERVAL_EPSILON
+    {
+        hi += 1;
+    }
+    (intervals[lo].y_min, intervals[hi].y_max, lo > 0)
 }
 
 /// Emits a top surface (`is_top == true`) or cave-ceiling underside
@@ -385,6 +403,7 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
     bounds: [f32; 4],
     y_min: f32,
     y_max: f32,
+    span_bounds: (f32, f32, bool),
     material: MaterialId,
     neighbors: [Option<&ColumnStack>; 4],
     top_hs: Option<[f32; 4]>,
@@ -437,7 +456,19 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
     for (edge, neighbor) in edges.iter().zip(neighbors) {
         emit_side_faces(y_min, y_max, neighbor, scratch, |s0, s1| {
             emit_stitched_side_quad(
-                world, sink, edge, neighbor, y_min, y_max, s0, s1, material, top_hs, bot_hs, config,
+                world,
+                sink,
+                edge,
+                neighbor,
+                y_min,
+                y_max,
+                span_bounds,
+                s0,
+                s1,
+                material,
+                top_hs,
+                bot_hs,
+                config,
             );
         });
     }
@@ -453,6 +484,7 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
     neighbor: Option<&ColumnStack>,
     iv_y_min: f32,
     iv_y_max: f32,
+    span_bounds: (f32, f32, bool),
     s0: f32,
     s1: f32,
     material: MaterialId,
@@ -472,21 +504,27 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         return;
     }
 
+    let (span_bot, span_top, span_has_air_below) = span_bounds;
     let at_top = top_hs.is_some() && (iv_y_max - s1).abs() <= INTERVAL_EPSILON;
     let at_bot = bot_hs.is_some() && (s0 - iv_y_min).abs() <= INTERVAL_EPSILON;
 
-    // Suppress micro-step vertical walls already bridged smoothly by adjacent
-    // sloped top surfaces or cave ceilings.
+    // Suppress any exposed side sub-span (including multi-strata slices) that
+    // lies inside a height range already bridged smoothly by adjacent top
+    // surfaces or cave ceilings.
     if let Some(ncol) = neighbor {
-        if at_top
-            && let Some(ny) = closest_exposed_elevation(ncol, s0, INTERVAL_EPSILON * 10.0, true)
-            && (iv_y_max - ny).abs() <= config.stitch_threshold
+        if let Some(ny) = closest_exposed_elevation(ncol, span_top, config.stitch_threshold, true)
+            && ny <= span_top + INTERVAL_EPSILON
+            && s0 >= ny - INTERVAL_EPSILON
+            && s1 <= span_top + INTERVAL_EPSILON
         {
             return;
         }
-        if at_bot
-            && let Some(ny) = closest_exposed_elevation(ncol, s1, INTERVAL_EPSILON * 10.0, false)
-            && (ny - iv_y_min).abs() <= config.stitch_threshold
+        if span_has_air_below
+            && let Some(ny) =
+                closest_exposed_elevation(ncol, span_bot, config.stitch_threshold, false)
+            && ny >= span_bot - INTERVAL_EPSILON
+            && s0 >= span_bot - INTERVAL_EPSILON
+            && s1 <= ny + INTERVAL_EPSILON
         {
             return;
         }
@@ -1197,5 +1235,34 @@ mod tests {
         assert!((h_from_low - expected).abs() < 1e-4);
         assert!((h_from_mid - expected).abs() < 1e-4);
         assert!((h_from_high - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_mode_suppresses_multi_strata_fins_on_sloped_quarry_rim() {
+        let mut world = TerrainWorld::default();
+        // Column (0, 0) has stacked clay + topsoil (top = 16.5).
+        // Neighbor (1, 0) is dug slightly lower into clay (top = 14.5), within stitch_threshold (2.5).
+        let c0 = world.column_mut(0, 0);
+        c0.insert_material(0.0, 15.0, presets::CLAY);
+        c0.insert_material(15.0, 16.5, presets::TOPSOIL);
+        world
+            .column_mut(1, 0)
+            .insert_material(0.0, 14.5, presets::CLAY);
+
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+        // No interior +X vertical side wall should be emitted at x = 1.0 between
+        // the two smoothly bridged columns (neither clay [14.5..15] nor topsoil [15..16.5]).
+        let has_interior_fin = mesh
+            .vertices
+            .iter()
+            .any(|v| (v.position[0] - 1.0).abs() < 1e-4 && v.normal[0] > 0.9);
+        assert!(
+            !has_interior_fin,
+            "multi-strata side fin inside smoothly bridged slope should be suppressed"
+        );
     }
 }
