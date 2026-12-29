@@ -350,6 +350,100 @@ fn emit_side_faces<F: FnMut(f32, f32)>(
     }
 }
 
+/// Computes the continuous elevation at grid corner `(vx, vz)` by averaging
+/// matching exposed surface (`is_top == true`) or cave-ceiling (`is_top == false`)
+/// elevations from the 4 columns incident to `(vx, vz)`.
+///
+/// Neighboring elevations differing from `reference_y` by more than
+/// `stitch_threshold` are excluded so sheer cliffs and cave portals retain
+/// crisp vertical breaks instead of tearing.
+#[must_use]
+pub fn sample_smooth_corner_height(
+    world: &TerrainWorld,
+    vx: i32,
+    vz: i32,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> f32 {
+    let threshold = stitch_threshold.max(0.0);
+    let mut sum = 0.0_f32;
+    let mut count = 0.0_f32;
+
+    for (cx, cz) in [(vx - 1, vz - 1), (vx, vz - 1), (vx - 1, vz), (vx, vz)] {
+        if let Some(col) = world.column(cx, cz)
+            && let Some(y) = closest_exposed_elevation(col, reference_y, threshold, is_top)
+        {
+            sum += y;
+            count += 1.0;
+        }
+    }
+
+    if count > 0.0 {
+        sum / count
+    } else {
+        reference_y
+    }
+}
+
+/// Returns the 4 smoothed corner elevations `[y(cx,cz), y(cx,cz+1), y(cx+1,cz+1), y(cx+1,cz)]`
+/// matching the CCW quad vertex layout for column `(cx, cz)`.
+#[must_use]
+pub fn smooth_quad_corner_heights(
+    world: &TerrainWorld,
+    cx: i32,
+    cz: i32,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> [f32; 4] {
+    [
+        sample_smooth_corner_height(world, cx, cz, reference_y, stitch_threshold, is_top),
+        sample_smooth_corner_height(world, cx, cz + 1, reference_y, stitch_threshold, is_top),
+        sample_smooth_corner_height(world, cx + 1, cz + 1, reference_y, stitch_threshold, is_top),
+        sample_smooth_corner_height(world, cx + 1, cz, reference_y, stitch_threshold, is_top),
+    ]
+}
+
+/// Finds the exposed top (`is_top == true`) or underside (`is_top == false`)
+/// elevation in `col` closest to `reference_y` within `threshold`.
+fn closest_exposed_elevation(
+    col: &ColumnStack,
+    reference_y: f32,
+    threshold: f32,
+    is_top: bool,
+) -> Option<f32> {
+    let intervals = col.intervals();
+    let mut best_y: Option<f32> = None;
+    let mut best_diff = threshold;
+
+    for (idx, iv) in intervals.iter().enumerate() {
+        let candidate = if is_top {
+            let covered_above = intervals
+                .get(idx + 1)
+                .is_some_and(|next| (next.y_min - iv.y_max) <= INTERVAL_EPSILON);
+            if covered_above {
+                continue;
+            }
+            iv.y_max
+        } else {
+            let exposed_below = idx > 0 && (iv.y_min - intervals[idx - 1].y_max) > INTERVAL_EPSILON;
+            if !exposed_below {
+                continue;
+            }
+            iv.y_min
+        };
+
+        let diff = (candidate - reference_y).abs();
+        if diff <= best_diff {
+            best_diff = diff;
+            best_y = Some(candidate);
+        }
+    }
+
+    best_y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +552,80 @@ mod tests {
         let a = extract_chunk_mesh_buffer(&world, ChunkCoord::new(0, 0));
         let b = extract_chunk_mesh_buffer_with_config(&world, ChunkCoord::new(0, 0), stepped);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn smooth_corner_preserves_flat_plane() {
+        let mut world = TerrainWorld::default();
+        for z in 0..4 {
+            for x in 0..4 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 6.0, presets::TOPSOIL);
+            }
+        }
+        let corners = smooth_quad_corner_heights(&world, 1, 1, 6.0, 2.5, true);
+        for h in corners {
+            assert!((h - 6.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn smooth_corner_averages_gentle_slope_continuously() {
+        let mut world = TerrainWorld::default();
+        for z in 0..4 {
+            for x in 0..4 {
+                #[allow(clippy::cast_precision_loss)]
+                let h = 4.0 + x as f32 * 0.5;
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::TOPSOIL);
+            }
+        }
+        // Columns (1, 1) (height 4.5) and (2, 1) (height 5.0) share corner (2, 2).
+        let left_corners = smooth_quad_corner_heights(&world, 1, 1, 4.5, 2.5, true);
+        let right_corners = smooth_quad_corner_heights(&world, 2, 1, 5.0, 2.5, true);
+
+        // Shared edge corners: left[2] == right[1] and left[3] == right[0], both averaging 4.75.
+        assert!((left_corners[2] - 4.75).abs() < 1e-4);
+        assert!((left_corners[2] - right_corners[1]).abs() < 1e-4);
+        assert!((left_corners[3] - right_corners[0]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_corner_respects_cliff_discontinuity() {
+        let mut world = TerrainWorld::default();
+        // High plateau at x <= 1 (y = 12.0), sheer drop at x >= 2 (y = 2.0).
+        for z in 0..4 {
+            for x in 0..4 {
+                let h = if x <= 1 { 12.0 } else { 2.0 };
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::GRANITE);
+            }
+        }
+        // Threshold 2.5 < cliff drop 10.0: plateau corner stays at 12.0, floor stays at 2.0.
+        let top_h = sample_smooth_corner_height(&world, 2, 2, 12.0, 2.5, true);
+        let bot_h = sample_smooth_corner_height(&world, 2, 2, 2.0, 2.5, true);
+        assert!((top_h - 12.0).abs() < 1e-4);
+        assert!((bot_h - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_corner_handles_cave_ceilings_independently() {
+        let mut world = TerrainWorld::default();
+        for z in 0..4 {
+            for x in 0..4 {
+                let col = world.column_mut(x, z);
+                col.insert_material(0.0, 15.0, presets::LIMESTONE);
+                #[allow(clippy::cast_precision_loss)]
+                let ceil = 7.0 + x as f32 * 0.5;
+                let _ = col.carve_range(3.0, ceil);
+            }
+        }
+        // Cave ceiling at corner (2, 2) averages columns x=1 (7.5) and x=2 (8.0) -> 7.75,
+        // ignoring the top ground surface at y = 15.0.
+        let ceil_h = sample_smooth_corner_height(&world, 2, 2, 7.5, 2.5, false);
+        assert!((ceil_h - 7.75).abs() < 1e-4);
     }
 }
