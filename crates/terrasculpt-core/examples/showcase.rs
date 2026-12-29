@@ -485,6 +485,10 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
     <input id="showWater" type="checkbox" checked />
     Show Water Table (y = {water_level:.1} m)
   </label>
+  <label class="toggle-row">
+    <input id="showDetail" type="checkbox" checked />
+    Triplanar Detail &amp; AO
+  </label>
 
   <div class="section-title">Materials</div>
   <div class="legend">{legend_html}</div>
@@ -527,18 +531,84 @@ const fsSrc = `
   uniform float uClipX;
   uniform float uClipZ;
   uniform float uAlpha;
+  uniform float uDetail;
+  uniform float uWaterY;
+  uniform vec3 uEye;
   varying vec3 vPos;
   varying vec3 vNorm;
   varying vec3 vCol;
+
+  float hash21(vec2 p) {{
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }}
+
+  float vnoise(vec2 p) {{
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }}
+
+  float fbm(vec2 p) {{
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 3; i++) {{
+      v += a * vnoise(p);
+      p = p * 2.03 + vec2(17.1, 31.7);
+      a *= 0.5;
+    }}
+    return v;
+  }}
+
+  float triplanarFbm(vec3 p, vec3 n) {{
+    vec3 w = pow(abs(n), vec3(4.0));
+    w /= max(w.x + w.y + w.z, 1e-4);
+    return fbm(p.yz) * w.x + fbm(p.xz) * w.y + fbm(p.xy) * w.z;
+  }}
+
   void main() {{
     if (vPos.x > uClipX || vPos.z > uClipZ) discard;
     vec3 n = normalize(vNorm);
+    vec3 viewDir = normalize(uEye - vPos);
     vec3 sun = normalize(vec3(0.55, 0.82, 0.42));
     float diff = max(dot(n, sun), 0.0);
     float hemi = 0.5 + 0.5 * n.y;
+
+    if (uAlpha < 0.99) {{
+      float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
+      float ripple = fbm(vPos.xz * 1.9);
+      vec3 waterCol = mix(vCol * 0.82, vec3(0.55, 0.85, 0.98), fresnel * 0.65 + ripple * 0.18);
+      gl_FragColor = vec4(waterCol, clamp(uAlpha + fresnel * 0.22, 0.0, 0.85));
+      return;
+    }}
+
+    vec3 albedo = vCol;
+    float ao = 1.0;
+    if (uDetail > 0.5) {{
+      float macro = triplanarFbm(vPos * 0.85, n);
+      float micro = triplanarFbm(vPos * 3.4, n);
+      float steep = 1.0 - abs(n.y);
+      float strata = 0.5 + 0.5 * sin(vPos.y * 4.8 + macro * 2.6);
+      float grain = 0.86 + 0.22 * macro + 0.10 * (micro - 0.5);
+      grain *= mix(1.0, 0.88 + 0.22 * strata, steep * 0.85);
+      albedo *= grain;
+      // Dampen earth/rock near and below the groundwater table.
+      float wet = 1.0 - smoothstep(uWaterY - 0.4, uWaterY + 1.1, vPos.y);
+      albedo *= mix(1.0, 0.76, wet);
+      // Cavity & underside ambient occlusion.
+      ao = mix(0.68, 1.0, clamp(0.25 + hemi * 0.75, 0.0, 1.0)) * (0.90 + 0.16 * macro);
+    }}
+
     // Slight warm cave bounce on undersides (-Y) so cave ceilings remain legible.
     vec3 ambient = mix(vec3(0.18, 0.16, 0.15), vec3(0.32, 0.36, 0.42), hemi);
-    vec3 color = vCol * (ambient + diff * 0.78);
+    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 4.0) * max(n.y, 0.0) * 0.10 * uDetail;
+    vec3 color = albedo * (ambient * ao + diff * 0.80) + vec3(0.45, 0.58, 0.72) * rim;
     // Subtle height fog / contrast.
     float shade = clamp(0.75 + vPos.y * 0.012, 0.72, 1.12);
     gl_FragColor = vec4(color * shade, uAlpha);
@@ -597,6 +667,9 @@ const uMVP = gl.getUniformLocation(prog, 'uMVP');
 const uClipX = gl.getUniformLocation(prog, 'uClipX');
 const uClipZ = gl.getUniformLocation(prog, 'uClipZ');
 const uAlpha = gl.getUniformLocation(prog, 'uAlpha');
+const uDetail = gl.getUniformLocation(prog, 'uDetail');
+const uWaterY = gl.getUniformLocation(prog, 'uWaterY');
+const uEye = gl.getUniformLocation(prog, 'uEye');
 
 let yaw = 0.78, pitch = 0.50, dist = 56.0;
 let target = [16, 13, 16];
@@ -605,10 +678,12 @@ const clipZEl = document.getElementById('clipZ');
 const clipXVal = document.getElementById('clipXVal');
 const clipZVal = document.getElementById('clipZVal');
 const showWaterEl = document.getElementById('showWater');
+const showDetailEl = document.getElementById('showDetail');
 
 clipXEl.addEventListener('input', () => {{ clipXVal.textContent = clipXEl.value; draw(); }});
 clipZEl.addEventListener('input', () => {{ clipZVal.textContent = clipZEl.value; draw(); }});
 showWaterEl.addEventListener('change', () => {{ draw(); }});
+showDetailEl.addEventListener('change', () => {{ draw(); }});
 
 window.setView = function(name) {{
   if (name === 'overview') {{
@@ -712,6 +787,9 @@ function draw() {{
   gl.uniformMatrix4fv(uMVP, false, mvp);
   gl.uniform1f(uClipX, parseFloat(clipXEl.value));
   gl.uniform1f(uClipZ, parseFloat(clipZEl.value));
+  gl.uniform1f(uDetail, showDetailEl.checked ? 1.0 : 0.0);
+  gl.uniform1f(uWaterY, WATER_Y);
+  gl.uniform3fv(uEye, eye);
 
   gl.disable(gl.BLEND);
   gl.depthMask(true);
