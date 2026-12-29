@@ -587,14 +587,18 @@ fn emit_side_faces<F: FnMut(f32, f32)>(
     }
 }
 
-/// Computes the continuous elevation at grid corner `(vx, vz)` by averaging
-/// matching exposed surface (`is_top == true`) or cave-ceiling (`is_top == false`)
-/// elevations from the 4 columns incident to `(vx, vz)`.
+/// Computes the continuous elevation at grid corner `(vx, vz)` by clustering
+/// exposed surface (`is_top == true`) or cave-ceiling (`is_top == false`)
+/// elevations from the 4 columns incident to `(vx, vz)` into connected groups
+/// separated by jumps greater than `stitch_threshold`, and returning the mean
+/// of the cluster containing `reference_y`.
 ///
-/// Neighboring elevations differing from `reference_y` by more than
-/// `stitch_threshold` are excluded so sheer cliffs and cave portals retain
-/// crisp vertical breaks instead of tearing.
+/// Because clustering depends only on the incident elevations at `(vx, vz)`,
+/// every column belonging to the same cluster computes the exact same shared
+/// corner height—preventing triangular tears on steep slopes while preserving
+/// crisp breaks at sheer cliffs and cave portals.
 #[must_use]
+#[allow(clippy::cast_precision_loss)]
 pub fn sample_smooth_corner_height(
     world: &TerrainWorld,
     vx: i32,
@@ -604,22 +608,69 @@ pub fn sample_smooth_corner_height(
     is_top: bool,
 ) -> f32 {
     let threshold = stitch_threshold.max(0.0);
-    let mut sum = 0.0_f32;
-    let mut count = 0.0_f32;
+    let mut candidates: Vec<f32> = Vec::with_capacity(8);
 
     for (cx, cz) in [(vx - 1, vz - 1), (vx, vz - 1), (vx - 1, vz), (vx, vz)] {
-        if let Some(col) = world.column(cx, cz)
-            && let Some(y) = closest_exposed_elevation(col, reference_y, threshold, is_top)
-        {
-            sum += y;
-            count += 1.0;
+        if let Some(col) = world.column(cx, cz) {
+            collect_exposed_elevations(col, is_top, &mut candidates);
         }
     }
 
-    if count > 0.0 {
-        sum / count
-    } else {
-        reference_y
+    if candidates.is_empty() {
+        return reference_y;
+    }
+
+    candidates.sort_unstable_by(f32::total_cmp);
+
+    // Find the candidate closest to `reference_y` within `threshold`.
+    let mut best_idx: Option<usize> = None;
+    let mut best_diff = threshold;
+    for (i, &y) in candidates.iter().enumerate() {
+        let diff = (y - reference_y).abs();
+        if diff <= best_diff {
+            best_diff = diff;
+            best_idx = Some(i);
+        }
+    }
+
+    let Some(anchor) = best_idx else {
+        return reference_y;
+    };
+
+    // Expand left and right through the connected component where consecutive
+    // sorted elevations differ by at most `threshold`.
+    let mut lo = anchor;
+    while lo > 0 && (candidates[lo] - candidates[lo - 1]) <= threshold {
+        lo -= 1;
+    }
+    let mut hi = anchor;
+    while hi + 1 < candidates.len() && (candidates[hi + 1] - candidates[hi]) <= threshold {
+        hi += 1;
+    }
+
+    let slice = &candidates[lo..=hi];
+    let sum: f32 = slice.iter().sum();
+    sum / slice.len() as f32
+}
+
+/// Appends all exposed top (`is_top == true`) or underside (`is_top == false`)
+/// elevations from `col` into `out`.
+fn collect_exposed_elevations(col: &ColumnStack, is_top: bool, out: &mut Vec<f32>) {
+    let intervals = col.intervals();
+    for (idx, iv) in intervals.iter().enumerate() {
+        if is_top {
+            let covered_above = intervals
+                .get(idx + 1)
+                .is_some_and(|next| (next.y_min - iv.y_max) <= INTERVAL_EPSILON);
+            if !covered_above {
+                out.push(iv.y_max);
+            }
+        } else {
+            let exposed_below = idx > 0 && (iv.y_min - intervals[idx - 1].y_max) > INTERVAL_EPSILON;
+            if exposed_below {
+                out.push(iv.y_min);
+            }
+        }
     }
 }
 
@@ -1117,5 +1168,34 @@ mod tests {
             .iter()
             .any(|v| (v.position[0] - 2.0).abs() < 1e-4 && v.normal[0] > 0.9);
         assert!(has_cliff_wall, "sheer cliff wall should be preserved");
+    }
+
+    #[test]
+    fn smooth_corner_clustering_agrees_across_steep_slope() {
+        let mut world = TerrainWorld::default();
+        // Steep 2x2 corner with heights 24.0, 26.2, 26.2, 28.0: total spread (4.0)
+        // exceeds stitch_threshold (2.5), yet consecutive steps (2.2, 1.8) are
+        // within threshold so all 4 columns belong to one connected cluster.
+        world
+            .column_mut(0, 0)
+            .insert_material(0.0, 24.0, presets::GRANITE);
+        world
+            .column_mut(1, 0)
+            .insert_material(0.0, 26.2, presets::GRANITE);
+        world
+            .column_mut(0, 1)
+            .insert_material(0.0, 26.2, presets::GRANITE);
+        world
+            .column_mut(1, 1)
+            .insert_material(0.0, 28.0, presets::GRANITE);
+
+        let h_from_low = sample_smooth_corner_height(&world, 1, 1, 24.0, 2.5, true);
+        let h_from_mid = sample_smooth_corner_height(&world, 1, 1, 26.2, 2.5, true);
+        let h_from_high = sample_smooth_corner_height(&world, 1, 1, 28.0, 2.5, true);
+        let expected = (24.0 + 26.2 + 26.2 + 28.0) / 4.0;
+
+        assert!((h_from_low - expected).abs() < 1e-4);
+        assert!((h_from_mid - expected).abs() < 1e-4);
+        assert!((h_from_high - expected).abs() < 1e-4);
     }
 }
