@@ -176,6 +176,10 @@ pub struct MeshingConfig {
     /// along chunk borders to hide T-junction cracks across mixed-LOD seams.
     /// `0.0` disables border skirts.
     pub border_skirt_depth: f32,
+    /// Horizontal XZ corner bevel/relaxation strength in `[0.0, 0.35]` applied
+    /// to vertical cave and cliff walls in [`MeshExtractionMode::Smooth`].
+    /// `0.25` turns 90-degree diagonal staircases into straight 45-degree walls.
+    pub wall_smoothing: f32,
 }
 
 impl Default for MeshingConfig {
@@ -193,6 +197,7 @@ impl MeshingConfig {
             stitch_threshold: 2.0,
             lod: 0,
             border_skirt_depth: 0.0,
+            wall_smoothing: 0.0,
         }
     }
 
@@ -204,6 +209,7 @@ impl MeshingConfig {
             stitch_threshold: 2.5,
             lod: 0,
             border_skirt_depth: 0.0,
+            wall_smoothing: 0.25,
         }
     }
 
@@ -223,6 +229,20 @@ impl MeshingConfig {
     #[must_use]
     pub const fn with_border_skirt(mut self, depth: f32) -> Self {
         self.border_skirt_depth = if depth > 0.0 { depth } else { 0.0 };
+        self
+    }
+
+    /// Returns a copy of this configuration with horizontal wall corner
+    /// smoothing strength clamped to `[0.0, 0.35]`.
+    #[must_use]
+    pub const fn with_wall_smoothing(mut self, strength: f32) -> Self {
+        self.wall_smoothing = if strength <= 0.0 {
+            0.0
+        } else if strength >= 0.35 {
+            0.35
+        } else {
+            strength
+        };
         self
     }
 
@@ -1328,6 +1348,79 @@ fn closest_exposed_material(
     best_mat
 }
 
+/// Returns `(solid_count, sx, sz)` summarizing which of the 4 columns incident
+/// to grid corner `(vx, vz)` are solid at elevation `y`.
+///
+/// `(sx, sz)` points from `(vx, vz)` toward the solid quadrants.
+fn corner_solid_occupancy(world: &TerrainWorld, vx: i32, vz: i32, y: f32) -> (u8, f32, f32) {
+    let solid = |cx: i32, cz: i32| {
+        world
+            .column(cx, cz)
+            .is_some_and(|col| col.query_at_y(y).is_some())
+    };
+    let nw = solid(vx - 1, vz - 1);
+    let ne = solid(vx, vz - 1);
+    let sw = solid(vx - 1, vz);
+    let se = solid(vx, vz);
+
+    let count = u8::from(nw) + u8::from(ne) + u8::from(sw) + u8::from(se);
+    let sx = f32::from(ne) + f32::from(se) - f32::from(nw) - f32::from(sw);
+    let sz = f32::from(sw) + f32::from(se) - f32::from(nw) - f32::from(ne);
+    (count, sx, sz)
+}
+
+/// Computes a deterministic horizontal `[dx, dz]` relaxation offset (in world
+/// units) for grid corner `(vx, vz)` at elevation `y` from the local 2x2 solid
+/// occupancy.
+///
+/// Straight walls and interior/exterior corners return `[0.0, 0.0]`. Convex
+/// (`1` solid) and concave (`3` solid) 90-degree corners shift along the
+/// 45-degree diagonal toward the chord of their adjacent wall segments; at
+/// `strength = 0.25`, a 90-degree staircase collapses into a straight 45-degree
+/// wall while remaining watertight across all faces sharing `(vx, vz)`.
+#[must_use]
+pub fn sample_wall_corner_offset(
+    world: &TerrainWorld,
+    vx: i32,
+    vz: i32,
+    y: f32,
+    strength: f32,
+) -> [f32; 2] {
+    let s = strength.clamp(0.0, 0.35);
+    if s <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let (count, sx, sz) = corner_solid_occupancy(world, vx, vz, y);
+    let scale = s * world.cell_size();
+    match count {
+        1 => [sx * scale, sz * scale],
+        3 => [-sx * scale, -sz * scale],
+        _ => [0.0, 0.0],
+    }
+}
+
+/// Computes a smooth outward-facing horizontal unit normal at grid corner
+/// `(vx, vz)` and elevation `y` from the local 2x2 solid occupancy, returning
+/// `fallback` when the occupancy gradient is degenerate.
+#[must_use]
+pub fn sample_wall_corner_normal(
+    world: &TerrainWorld,
+    vx: i32,
+    vz: i32,
+    y: f32,
+    fallback: [f32; 3],
+) -> [f32; 3] {
+    let (_, sx, sz) = corner_solid_occupancy(world, vx, vz, y);
+    let nx = -sx;
+    let nz = -sz;
+    let len = (nx * nx + nz * nz).sqrt();
+    if len > 1e-6 {
+        [nx / len, 0.0, nz / len]
+    } else {
+        fallback
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1978,5 +2071,62 @@ mod tests {
                 v.position[1]
             );
         }
+    }
+
+    #[test]
+    fn wall_corner_offset_and_normal_smooth_staircase_diagonals() {
+        let mut world = TerrainWorld::default();
+        // Diagonal solid half-space: columns with x + z < 10 are solid up to y = 8.0.
+        for z in 0..12 {
+            for x in 0..12 {
+                if x + z < 10 {
+                    world
+                        .column_mut(x, z)
+                        .insert_material(0.0, 8.0, presets::GRANITE);
+                }
+            }
+        }
+
+        // Strength 0.0 always produces zero offset.
+        assert_eq!(
+            sample_wall_corner_offset(&world, 5, 5, 4.0, 0.0),
+            [0.0, 0.0]
+        );
+
+        // At strength = 0.25, both concave (5, 5) and convex (6, 5) staircase corners
+        // relax onto the exact 45-degree diagonal x + z = 10.5 with diagonal unit normal.
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        for (vx, vz) in [(5, 5), (6, 4), (6, 5), (5, 6)] {
+            let [dx, dz] = sample_wall_corner_offset(&world, vx, vz, 4.0, 0.25);
+            #[allow(clippy::cast_precision_loss)]
+            let rx = vx as f32 + dx;
+            #[allow(clippy::cast_precision_loss)]
+            let rz = vz as f32 + dz;
+            assert!(
+                ((rx + rz) - 10.5).abs() < 1e-4,
+                "corner ({vx}, {vz}) relaxed to ({rx}, {rz}), expected x + z == 10.5"
+            );
+
+            let n = sample_wall_corner_normal(&world, vx, vz, 4.0, [1.0, 0.0, 0.0]);
+            assert!((n[0] - inv_sqrt2).abs() < 1e-4);
+            assert!(n[1].abs() < 1e-4);
+            assert!((n[2] - inv_sqrt2).abs() < 1e-4);
+        }
+
+        // Straight axis-aligned wall (x < 4) has zero bevel offset and +X normal.
+        let mut flat = TerrainWorld::default();
+        for z in 0..8 {
+            for x in 0..4 {
+                flat.column_mut(x, z)
+                    .insert_material(0.0, 8.0, presets::GRANITE);
+            }
+        }
+        assert_eq!(
+            sample_wall_corner_offset(&flat, 4, 4, 4.0, 0.25),
+            [0.0, 0.0]
+        );
+        let flat_n = sample_wall_corner_normal(&flat, 4, 4, 4.0, [0.0, 0.0, 1.0]);
+        assert!((flat_n[0] - 1.0).abs() < 1e-4);
+        assert!(flat_n[2].abs() < 1e-4);
     }
 }
