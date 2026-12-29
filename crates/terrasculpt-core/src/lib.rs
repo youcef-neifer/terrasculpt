@@ -15,7 +15,7 @@ pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
 pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
-pub use math::Vec3;
+pub use math::{Vec3, fbm_2d, value_noise_2d};
 pub use mechanics::{
     CollapseConfig, CollapseEvent, MechanicsHook, MechanicsReport, NoopMechanicsHook, SlumpConfig,
     relax_slumping, resolve_overhang_collapse, step_mechanics,
