@@ -76,3 +76,13 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Build and run C++ FFI smoke test
+        run: |
+          cargo build --release -p terrasculpt-ffi
+          g++ -std=c++17 -Wall -Wextra -Werror -Iinclude \
+            examples/cpp/smoke_test.cpp \
+            target/release/libterrasculpt_ffi.a \
+            -lpthread -ldl -lm \
+            -o target/release/cpp_smoke_test
+          ./target/release/cpp_smoke_test

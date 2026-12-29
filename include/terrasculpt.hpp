@@ -1,0 +1,186 @@
+/*
+ * TerraSculpt Header-Only C++17 Wrapper (Apache License 2.0)
+ *
+ * Thin RAII wrapper over `terrasculpt.h` for idiomatic C++ integration.
+ */
+
+#ifndef TERRASCULPT_HPP
+#define TERRASCULPT_HPP
+
+#include "terrasculpt.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+
+namespace terrasculpt {
+
+namespace presets {
+inline constexpr uint16_t Topsoil = TS_MATERIAL_TOPSOIL;
+inline constexpr uint16_t Sand = TS_MATERIAL_SAND;
+inline constexpr uint16_t Clay = TS_MATERIAL_CLAY;
+inline constexpr uint16_t Limestone = TS_MATERIAL_LIMESTONE;
+inline constexpr uint16_t Granite = TS_MATERIAL_GRANITE;
+inline constexpr uint16_t Bedrock = TS_MATERIAL_BEDROCK;
+} // namespace presets
+
+using Vec3 = TsVec3;
+using Vertex = TsVertex;
+using RaycastHit = TsRaycastHit;
+using MechanicsReport = TsMechanicsReport;
+
+/// RAII wrapper owning an extracted chunk mesh buffer.
+class MeshBuffer {
+public:
+    explicit MeshBuffer(TsMeshBuffer *raw = nullptr) noexcept : handle_(raw) {}
+
+    ~MeshBuffer() {
+        reset();
+    }
+
+    MeshBuffer(const MeshBuffer &) = delete;
+    MeshBuffer &operator=(const MeshBuffer &) = delete;
+
+    MeshBuffer(MeshBuffer &&other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+    MeshBuffer &operator=(MeshBuffer &&other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] size_t vertex_count() const noexcept {
+        return terrasculpt_mesh_vertex_count(handle_);
+    }
+
+    [[nodiscard]] const Vertex *vertices() const noexcept {
+        return terrasculpt_mesh_vertices(handle_);
+    }
+
+    [[nodiscard]] size_t index_count() const noexcept {
+        return terrasculpt_mesh_index_count(handle_);
+    }
+
+    [[nodiscard]] const uint32_t *indices() const noexcept {
+        return terrasculpt_mesh_indices(handle_);
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        return index_count() == 0;
+    }
+
+    void reset() noexcept {
+        if (handle_ != nullptr) {
+            terrasculpt_mesh_free(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+private:
+    TsMeshBuffer *handle_;
+};
+
+/// RAII wrapper owning a `TsWorld`.
+class World {
+public:
+    explicit World(float cell_size = 1.0f) noexcept
+        : handle_(terrasculpt_world_new(cell_size)) {}
+
+    ~World() {
+        reset();
+    }
+
+    World(const World &) = delete;
+    World &operator=(const World &) = delete;
+
+    World(World &&other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+    World &operator=(World &&other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    void insert_column_material(
+        int32_t cx,
+        int32_t cz,
+        float y_min,
+        float y_max,
+        uint16_t material_id) noexcept {
+        terrasculpt_world_insert_column_material(handle_, cx, cz, y_min, y_max, material_id);
+    }
+
+    size_t raise(
+        float center_x,
+        float center_z,
+        float radius,
+        float strength,
+        uint16_t material_id) noexcept {
+        return terrasculpt_world_raise(handle_, center_x, center_z, radius, strength, material_id);
+    }
+
+    float dig(
+        float center_x,
+        float center_z,
+        float radius,
+        float depth,
+        bool respect_hardness = true) noexcept {
+        return terrasculpt_world_dig(handle_, center_x, center_z, radius, depth, respect_hardness);
+    }
+
+    float carve_sphere(Vec3 center, float radius, bool respect_hardness = true) noexcept {
+        return terrasculpt_world_carve_sphere(handle_, center, radius, respect_hardness);
+    }
+
+    float carve_capsule(
+        Vec3 start,
+        Vec3 end,
+        float radius,
+        bool respect_hardness = true) noexcept {
+        return terrasculpt_world_carve_capsule(handle_, start, end, radius, respect_hardness);
+    }
+
+    MechanicsReport step_mechanics_dirty(
+        size_t slump_iterations = 4,
+        size_t max_cohesion_span = 6,
+        bool settle_as_rubble = true) noexcept {
+        return terrasculpt_world_step_mechanics_dirty(
+            handle_, slump_iterations, max_cohesion_span, settle_as_rubble);
+    }
+
+    [[nodiscard]] bool is_solid(float x, float y, float z) const noexcept {
+        return terrasculpt_world_is_solid(handle_, x, y, z);
+    }
+
+    [[nodiscard]] std::optional<RaycastHit> raycast(
+        Vec3 origin,
+        Vec3 direction,
+        float max_distance) const noexcept {
+        RaycastHit hit{};
+        if (terrasculpt_world_raycast(handle_, origin, direction, max_distance, &hit)) {
+            return hit;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] MeshBuffer extract_chunk_mesh(int32_t chunk_x, int32_t chunk_z) const noexcept {
+        return MeshBuffer(terrasculpt_world_extract_chunk_mesh(handle_, chunk_x, chunk_z));
+    }
+
+    void reset() noexcept {
+        if (handle_ != nullptr) {
+            terrasculpt_world_free(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+private:
+    TsWorld *handle_;
+};
+
+} // namespace terrasculpt
+
+#endif // TERRASCULPT_HPP
