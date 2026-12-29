@@ -239,7 +239,9 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                 let covered_above = intervals
                     .get(idx + 1)
                     .is_some_and(|next| (next.y_min - iv.y_max) <= INTERVAL_EPSILON);
-                if !covered_above {
+                let top_hs = if covered_above {
+                    None
+                } else {
                     emit_horizontal_face(
                         world,
                         sink,
@@ -249,13 +251,13 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                         iv.material,
                         config,
                         true,
-                    );
-                }
+                    )
+                };
 
                 // 2. Bottom face (-Y) for cave ceilings and overhangs above an air gap.
                 let exposed_below =
                     idx > 0 && (iv.y_min - intervals[idx - 1].y_max) > INTERVAL_EPSILON;
-                if exposed_below {
+                let bot_hs = if exposed_below {
                     emit_horizontal_face(
                         world,
                         sink,
@@ -265,12 +267,16 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                         iv.material,
                         config,
                         false,
-                    );
-                }
+                    )
+                } else {
+                    None
+                };
 
                 // 3. Exposed side faces against each 4-connected neighbor.
                 emit_column_side_faces(
+                    world,
                     sink,
+                    (cx, cz),
                     bounds,
                     iv.y_min,
                     iv.y_max,
@@ -281,6 +287,9 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
                         neighbor_neg_z,
                         neighbor_pos_z,
                     ],
+                    top_hs,
+                    bot_hs,
+                    config,
                     &mut exposed_spans,
                 );
             }
@@ -291,6 +300,8 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
 /// Emits a top surface (`is_top == true`) or cave-ceiling underside
 /// (`is_top == false`) quad using either stepped or smooth corner heights and
 /// normals according to `config`.
+///
+/// Returns the 4 smoothed corner heights when in [`MeshExtractionMode::Smooth`].
 #[allow(clippy::too_many_arguments)]
 fn emit_horizontal_face<S: MeshSink + ?Sized>(
     world: &TerrainWorld,
@@ -301,7 +312,7 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
     material: MaterialId,
     config: MeshingConfig,
     is_top: bool,
-) {
+) -> Option<[f32; 4]> {
     let [x0, x1, z0, z1] = bounds;
     match config.mode {
         MeshExtractionMode::Stepped => {
@@ -318,6 +329,7 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
                     material,
                 );
             }
+            None
         }
         MeshExtractionMode::Smooth => {
             let (cx, cz) = column;
@@ -346,52 +358,193 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
                     material,
                 );
             }
+            Some(hs)
         }
     }
 }
 
+/// Geometry descriptor for one of the 4 vertical column edges.
+struct SideEdge {
+    p_a: [f32; 2],
+    p_b: [f32; 2],
+    v_a: (i32, i32),
+    v_b: (i32, i32),
+    corner_a: usize,
+    corner_b: usize,
+    normal: [f32; 3],
+}
+
 /// Emits exposed vertical side quads for an interval against its 4-connected
-/// neighbors (`-X`, `+X`, `-Z`, `+Z`).
+/// neighbors (`-X`, `+X`, `-Z`, `+Z`), stitching to smoothed corner heights and
+/// skipping redundant micro-step slivers when in [`MeshExtractionMode::Smooth`].
 #[allow(clippy::too_many_arguments)]
 fn emit_column_side_faces<S: MeshSink + ?Sized>(
+    world: &TerrainWorld,
     sink: &mut S,
+    column: (i32, i32),
     bounds: [f32; 4],
     y_min: f32,
     y_max: f32,
     material: MaterialId,
     neighbors: [Option<&ColumnStack>; 4],
+    top_hs: Option<[f32; 4]>,
+    bot_hs: Option<[f32; 4]>,
+    config: MeshingConfig,
     scratch: &mut Vec<(f32, f32)>,
 ) {
     let [x0, x1, z0, z1] = bounds;
+    let (cx, cz) = column;
 
-    emit_side_faces(y_min, y_max, neighbors[0], scratch, |y0, y1| {
+    let edges = [
+        SideEdge {
+            p_a: [x0, z0],
+            p_b: [x0, z1],
+            v_a: (cx, cz),
+            v_b: (cx, cz + 1),
+            corner_a: 0,
+            corner_b: 1,
+            normal: [-1.0, 0.0, 0.0],
+        },
+        SideEdge {
+            p_a: [x1, z1],
+            p_b: [x1, z0],
+            v_a: (cx + 1, cz + 1),
+            v_b: (cx + 1, cz),
+            corner_a: 2,
+            corner_b: 3,
+            normal: [1.0, 0.0, 0.0],
+        },
+        SideEdge {
+            p_a: [x1, z0],
+            p_b: [x0, z0],
+            v_a: (cx + 1, cz),
+            v_b: (cx, cz),
+            corner_a: 3,
+            corner_b: 0,
+            normal: [0.0, 0.0, -1.0],
+        },
+        SideEdge {
+            p_a: [x0, z1],
+            p_b: [x1, z1],
+            v_a: (cx, cz + 1),
+            v_b: (cx + 1, cz + 1),
+            corner_a: 1,
+            corner_b: 2,
+            normal: [0.0, 0.0, 1.0],
+        },
+    ];
+
+    for (edge, neighbor) in edges.iter().zip(neighbors) {
+        emit_side_faces(y_min, y_max, neighbor, scratch, |s0, s1| {
+            emit_stitched_side_quad(
+                world, sink, edge, neighbor, y_min, y_max, s0, s1, material, top_hs, bot_hs, config,
+            );
+        });
+    }
+}
+
+/// Emits a single vertical side quad for exposed span `[s0, s1]`, applying
+/// smooth-mode micro-step suppression and corner height stitching.
+#[allow(clippy::too_many_arguments)]
+fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
+    world: &TerrainWorld,
+    sink: &mut S,
+    edge: &SideEdge,
+    neighbor: Option<&ColumnStack>,
+    iv_y_min: f32,
+    iv_y_max: f32,
+    s0: f32,
+    s1: f32,
+    material: MaterialId,
+    top_hs: Option<[f32; 4]>,
+    bot_hs: Option<[f32; 4]>,
+    config: MeshingConfig,
+) {
+    let [xa, za] = edge.p_a;
+    let [xb, zb] = edge.p_b;
+
+    if config.mode == MeshExtractionMode::Stepped {
         sink.push_quad(
-            [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
-            [-1.0, 0.0, 0.0],
+            [[xa, s0, za], [xb, s0, zb], [xb, s1, zb], [xa, s1, za]],
+            edge.normal,
             material,
         );
-    });
-    emit_side_faces(y_min, y_max, neighbors[1], scratch, |y0, y1| {
-        sink.push_quad(
-            [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
-            [1.0, 0.0, 0.0],
-            material,
-        );
-    });
-    emit_side_faces(y_min, y_max, neighbors[2], scratch, |y0, y1| {
-        sink.push_quad(
-            [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
-            [0.0, 0.0, -1.0],
-            material,
-        );
-    });
-    emit_side_faces(y_min, y_max, neighbors[3], scratch, |y0, y1| {
-        sink.push_quad(
-            [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
-            [0.0, 0.0, 1.0],
-            material,
-        );
-    });
+        return;
+    }
+
+    let at_top = top_hs.is_some() && (iv_y_max - s1).abs() <= INTERVAL_EPSILON;
+    let at_bot = bot_hs.is_some() && (s0 - iv_y_min).abs() <= INTERVAL_EPSILON;
+
+    // Suppress micro-step vertical walls already bridged smoothly by adjacent
+    // sloped top surfaces or cave ceilings.
+    if let Some(ncol) = neighbor {
+        if at_top
+            && let Some(ny) = closest_exposed_elevation(ncol, s0, INTERVAL_EPSILON * 10.0, true)
+            && (iv_y_max - ny).abs() <= config.stitch_threshold
+        {
+            return;
+        }
+        if at_bot
+            && let Some(ny) = closest_exposed_elevation(ncol, s1, INTERVAL_EPSILON * 10.0, false)
+            && (ny - iv_y_min).abs() <= config.stitch_threshold
+        {
+            return;
+        }
+    }
+
+    let (mut y1_a, mut y1_b) = if let Some(hs) = top_hs
+        && at_top
+    {
+        (hs[edge.corner_a], hs[edge.corner_b])
+    } else {
+        (s1, s1)
+    };
+
+    let (y0_a, y0_b) = if let Some(hs) = bot_hs
+        && at_bot
+    {
+        (hs[edge.corner_a], hs[edge.corner_b])
+    } else if let Some(ncol) = neighbor
+        && closest_exposed_elevation(ncol, s0, INTERVAL_EPSILON * 10.0, true).is_some()
+    {
+        (
+            sample_smooth_corner_height(
+                world,
+                edge.v_a.0,
+                edge.v_a.1,
+                s0,
+                config.stitch_threshold,
+                true,
+            ),
+            sample_smooth_corner_height(
+                world,
+                edge.v_b.0,
+                edge.v_b.1,
+                s0,
+                config.stitch_threshold,
+                true,
+            ),
+        )
+    } else {
+        (s0, s0)
+    };
+
+    y1_a = y1_a.max(y0_a);
+    y1_b = y1_b.max(y0_b);
+    if (y1_a - y0_a).max(y1_b - y0_b) <= INTERVAL_EPSILON {
+        return;
+    }
+
+    sink.push_quad(
+        [
+            [xa, y0_a, za],
+            [xb, y0_b, zb],
+            [xb, y1_b, zb],
+            [xa, y1_a, za],
+        ],
+        edge.normal,
+        material,
+    );
 }
 
 /// Computes the vertical sub-spans of `[y_min, y_max]` not occluded by
@@ -915,5 +1068,54 @@ mod tests {
         assert!((left_v.position[1] - right_v.position[1]).abs() < 1e-4);
         assert!((left_v.normal[0] - right_v.normal[0]).abs() < 1e-4);
         assert!((left_v.normal[1] - right_v.normal[1]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_mode_suppresses_interior_micro_step_walls_on_gentle_slope() {
+        let mut world = TerrainWorld::default();
+        for z in 0..4 {
+            for x in 0..4 {
+                #[allow(clippy::cast_precision_loss)]
+                let h = 4.0 + x as f32 * 0.4;
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::TOPSOIL);
+            }
+        }
+
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+        // 16 smooth top quads (32 tris) + 16 outer perimeter walls (32 tris) = 64 tris.
+        // Zero interior vertical micro-step walls should be emitted.
+        assert_eq!(mesh.triangle_count(), 64);
+    }
+
+    #[test]
+    fn smooth_mode_keeps_and_stitches_sheer_cliff_walls() {
+        let mut world = TerrainWorld::default();
+        // Sheer 8-unit cliff between x <= 1 (y = 10.0) and x >= 2 (y = 2.0).
+        for z in 0..4 {
+            for x in 0..4 {
+                let h = if x <= 1 { 10.0 } else { 2.0 };
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::GRANITE);
+            }
+        }
+
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+        // Interior cliff face along x = 2.0 facing +X must still be emitted.
+        let has_cliff_wall = mesh
+            .vertices
+            .iter()
+            .any(|v| (v.position[0] - 2.0).abs() < 1e-4 && v.normal[0] > 0.9);
+        assert!(has_cliff_wall, "sheer cliff wall should be preserved");
     }
 }
