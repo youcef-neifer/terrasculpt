@@ -8,6 +8,8 @@ pub mod column;
 pub mod material;
 pub mod math;
 pub mod mechanics;
+pub mod mesh;
+pub mod query;
 pub mod sculpt;
 pub mod world;
 
@@ -18,6 +20,8 @@ pub use mechanics::{
     CollapseConfig, CollapseEvent, MechanicsHook, MechanicsReport, NoopMechanicsHook, SlumpConfig,
     relax_slumping, resolve_overhang_collapse, step_mechanics,
 };
+pub use mesh::{MeshBuffer, MeshSink, MeshVertex, extract_chunk_mesh, extract_chunk_mesh_buffer};
+pub use query::{RaycastHit, aabb_intersects_solid, raycast};
 pub use sculpt::{
     CarveCapsule, CarveSphere, DepositBrush, DigBrush, Falloff, FlattenBrush, RaiseBrush, SculptOp,
     SculptResult, SmoothBrush, dig_efficiency,
