@@ -419,6 +419,11 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
   .slider-row label {{ width: 52px; color: var(--muted); }}
   .slider-row input {{ flex: 1; accent-color: var(--accent); }}
   .slider-row span {{ width: 32px; text-align: right; font-variant-numeric: tabular-nums; }}
+  .toggle-row {{
+    display: flex; align-items: center; gap: 8px; font-size: 12px;
+    color: var(--text); margin: 8px 0 4px; cursor: pointer; user-select: none;
+  }}
+  .toggle-row input {{ accent-color: var(--accent); margin: 0; }}
   .legend {{
     display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px;
     margin-top: 8px; font-size: 12px; text-transform: capitalize;
@@ -471,6 +476,10 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
     <input id="clipZ" type="range" min="1" max="33" step="0.5" value="33" />
     <span id="clipZVal">33</span>
   </div>
+  <label class="toggle-row">
+    <input id="showWater" type="checkbox" checked />
+    Show Water Table (y = {water_level:.1} m)
+  </label>
 
   <div class="section-title">Materials</div>
   <div class="legend">{legend_html}</div>
@@ -512,6 +521,7 @@ const fsSrc = `
   precision mediump float;
   uniform float uClipX;
   uniform float uClipZ;
+  uniform float uAlpha;
   varying vec3 vPos;
   varying vec3 vNorm;
   varying vec3 vCol;
@@ -526,7 +536,7 @@ const fsSrc = `
     vec3 color = vCol * (ambient + diff * 0.78);
     // Subtle height fog / contrast.
     float shade = clamp(0.75 + vPos.y * 0.012, 0.72, 1.12);
-    gl_FragColor = vec4(color * shade, 1.0);
+    gl_FragColor = vec4(color * shade, uAlpha);
   }}
 `;
 
@@ -551,20 +561,37 @@ const ibo = gl.createBuffer();
 gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
 gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, IDATA, gl.STATIC_DRAW);
 
+const WATER_Y = {water_level};
+const WATER_DATA = new Float32Array([
+  0,  WATER_Y, 0,  0, 1, 0,  0.18, 0.62, 0.85,
+  32, WATER_Y, 0,  0, 1, 0,  0.18, 0.62, 0.85,
+  32, WATER_Y, 32, 0, 1, 0,  0.18, 0.62, 0.85,
+  0,  WATER_Y, 0,  0, 1, 0,  0.18, 0.62, 0.85,
+  32, WATER_Y, 32, 0, 1, 0,  0.18, 0.62, 0.85,
+  0,  WATER_Y, 32, 0, 1, 0,  0.18, 0.62, 0.85,
+]);
+const waterVbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, waterVbo);
+gl.bufferData(gl.ARRAY_BUFFER, WATER_DATA, gl.STATIC_DRAW);
+
 const stride = 9 * 4;
 const aPos = gl.getAttribLocation(prog, 'aPos');
 const aNorm = gl.getAttribLocation(prog, 'aNorm');
 const aCol = gl.getAttribLocation(prog, 'aCol');
 gl.enableVertexAttribArray(aPos);
-gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, stride, 0);
 gl.enableVertexAttribArray(aNorm);
-gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, stride, 12);
 gl.enableVertexAttribArray(aCol);
-gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, stride, 24);
+function bindAttribs(buf) {{
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, stride, 0);
+  gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, stride, 12);
+  gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, stride, 24);
+}}
 
 const uMVP = gl.getUniformLocation(prog, 'uMVP');
 const uClipX = gl.getUniformLocation(prog, 'uClipX');
 const uClipZ = gl.getUniformLocation(prog, 'uClipZ');
+const uAlpha = gl.getUniformLocation(prog, 'uAlpha');
 
 let yaw = 0.78, pitch = 0.50, dist = 56.0;
 let target = [16, 13, 16];
@@ -572,9 +599,11 @@ const clipXEl = document.getElementById('clipX');
 const clipZEl = document.getElementById('clipZ');
 const clipXVal = document.getElementById('clipXVal');
 const clipZVal = document.getElementById('clipZVal');
+const showWaterEl = document.getElementById('showWater');
 
 clipXEl.addEventListener('input', () => {{ clipXVal.textContent = clipXEl.value; draw(); }});
 clipZEl.addEventListener('input', () => {{ clipZVal.textContent = clipZEl.value; draw(); }});
+showWaterEl.addEventListener('change', () => {{ draw(); }});
 
 window.setView = function(name) {{
   if (name === 'overview') {{
@@ -678,7 +707,24 @@ function draw() {{
   gl.uniformMatrix4fv(uMVP, false, mvp);
   gl.uniform1f(uClipX, parseFloat(clipXEl.value));
   gl.uniform1f(uClipZ, parseFloat(clipZEl.value));
+
+  gl.disable(gl.BLEND);
+  gl.depthMask(true);
+  gl.uniform1f(uAlpha, 1.0);
+  bindAttribs(vbo);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
   gl.drawElements(gl.TRIANGLES, IDATA.length, gl.UNSIGNED_INT, 0);
+
+  if (showWaterEl.checked) {{
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.uniform1f(uAlpha, 0.42);
+    bindAttribs(waterVbo);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }}
 }}
 
 window.addEventListener('resize', resize);
