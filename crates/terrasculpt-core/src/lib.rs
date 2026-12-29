@@ -4,6 +4,12 @@
 //! of continuous layered material intervals, enabling mountains, caves, tunnels,
 //! overhangs, and localized soil mechanics without dense 3D voxel grids.
 
+pub mod column;
+pub mod material;
+
+pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
+pub use material::MaterialId;
+
 /// Returns the crate semantic version string.
 #[must_use]
 pub const fn version() -> &'static str {
