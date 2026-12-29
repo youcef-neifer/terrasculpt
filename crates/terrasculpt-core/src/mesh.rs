@@ -27,8 +27,21 @@ pub struct MeshVertex {
 /// directly into custom vertex/index buffers without intermediate copies.
 pub trait MeshSink {
     /// Receives a counter-clockwise outward-facing quad (`v0, v1, v2, v3`)
-    /// with outward `normal` and `material`.
+    /// with a single flat outward `normal` and `material`.
     fn push_quad(&mut self, positions: [[f32; 3]; 4], normal: [f32; 3], material: MaterialId);
+
+    /// Receives a counter-clockwise outward-facing quad (`v0, v1, v2, v3`)
+    /// with distinct per-vertex `normals` and `material`.
+    ///
+    /// Defaults to delegating to [`Self::push_quad`] using `normals[0]`.
+    fn push_smooth_quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        normals: [[f32; 3]; 4],
+        material: MaterialId,
+    ) {
+        self.push_quad(positions, normals[0], material);
+    }
 }
 
 /// Default CPU-side indexed triangle mesh buffer implementing [`MeshSink`].
@@ -71,10 +84,19 @@ impl MeshBuffer {
 
 impl MeshSink for MeshBuffer {
     fn push_quad(&mut self, positions: [[f32; 3]; 4], normal: [f32; 3], material: MaterialId) {
+        self.push_smooth_quad(positions, [normal; 4], material);
+    }
+
+    fn push_smooth_quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        normals: [[f32; 3]; 4],
+        material: MaterialId,
+    ) {
         let Ok(base) = u32::try_from(self.vertices.len()) else {
             return;
         };
-        for position in positions {
+        for (position, normal) in positions.into_iter().zip(normals) {
             self.vertices.push(MeshVertex {
                 position,
                 normal,
@@ -405,6 +427,64 @@ pub fn smooth_quad_corner_heights(
     ]
 }
 
+/// Computes a smooth outward-facing unit normal at grid corner `(vx, vz)` using
+/// central finite differences of neighboring smoothed corner elevations.
+///
+/// Adjacent columns and chunks sharing `(vx, vz)` compute identical normals,
+/// producing seamless organic shading across hills, valleys, and cave vaults.
+#[must_use]
+pub fn sample_smooth_corner_normal(
+    world: &TerrainWorld,
+    vx: i32,
+    vz: i32,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> [f32; 3] {
+    let cell = world.cell_size();
+    let h_neg_x =
+        sample_smooth_corner_height(world, vx - 1, vz, reference_y, stitch_threshold, is_top);
+    let h_pos_x =
+        sample_smooth_corner_height(world, vx + 1, vz, reference_y, stitch_threshold, is_top);
+    let h_neg_z =
+        sample_smooth_corner_height(world, vx, vz - 1, reference_y, stitch_threshold, is_top);
+    let h_pos_z =
+        sample_smooth_corner_height(world, vx, vz + 1, reference_y, stitch_threshold, is_top);
+
+    let dh_dx = (h_pos_x - h_neg_x) / (2.0 * cell);
+    let dh_dz = (h_pos_z - h_neg_z) / (2.0 * cell);
+
+    let sign = if is_top { 1.0_f32 } else { -1.0_f32 };
+    let nx = -dh_dx * sign;
+    let ny = sign;
+    let nz = -dh_dz * sign;
+    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    if len > 1e-6 {
+        [nx / len, ny / len, nz / len]
+    } else {
+        [0.0, sign, 0.0]
+    }
+}
+
+/// Returns the 4 smoothed outward-facing corner normals matching the CCW quad
+/// vertex layout `[n(cx,cz), n(cx,cz+1), n(cx+1,cz+1), n(cx+1,cz)]`.
+#[must_use]
+pub fn smooth_quad_corner_normals(
+    world: &TerrainWorld,
+    cx: i32,
+    cz: i32,
+    reference_y: f32,
+    stitch_threshold: f32,
+    is_top: bool,
+) -> [[f32; 3]; 4] {
+    [
+        sample_smooth_corner_normal(world, cx, cz, reference_y, stitch_threshold, is_top),
+        sample_smooth_corner_normal(world, cx, cz + 1, reference_y, stitch_threshold, is_top),
+        sample_smooth_corner_normal(world, cx + 1, cz + 1, reference_y, stitch_threshold, is_top),
+        sample_smooth_corner_normal(world, cx + 1, cz, reference_y, stitch_threshold, is_top),
+    ]
+}
+
 /// Finds the exposed top (`is_top == true`) or underside (`is_top == false`)
 /// elevation in `col` closest to `reference_y` within `threshold`.
 fn closest_exposed_elevation(
@@ -627,5 +707,72 @@ mod tests {
         // ignoring the top ground surface at y = 15.0.
         let ceil_h = sample_smooth_corner_height(&world, 2, 2, 7.5, 2.5, false);
         assert!((ceil_h - 7.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_normal_flat_plane_points_up_or_down() {
+        let mut world = TerrainWorld::default();
+        for z in 0..5 {
+            for x in 0..5 {
+                let col = world.column_mut(x, z);
+                col.insert_material(0.0, 12.0, presets::LIMESTONE);
+                let _ = col.carve_range(3.0, 7.0);
+            }
+        }
+        let n_top = sample_smooth_corner_normal(&world, 2, 2, 12.0, 2.5, true);
+        let n_ceil = sample_smooth_corner_normal(&world, 2, 2, 7.0, 2.5, false);
+        assert!(n_top[0].abs() < 1e-4 && (n_top[1] - 1.0).abs() < 1e-4 && n_top[2].abs() < 1e-4);
+        assert!(n_ceil[0].abs() < 1e-4 && (n_ceil[1] + 1.0).abs() < 1e-4 && n_ceil[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_normal_tilts_accurately_on_sloped_ramp() {
+        let mut world = TerrainWorld::default();
+        // 45-degree ramp rising in +X: h(x) = 2.0 + x.
+        for z in 0..6 {
+            for x in 0..6 {
+                #[allow(clippy::cast_precision_loss)]
+                let h = 2.0 + x as f32;
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::TOPSOIL);
+            }
+        }
+        let n = sample_smooth_corner_normal(&world, 3, 3, 5.0, 2.5, true);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-4);
+        // Normal for y = x + c is (-1/sqrt(2), 1/sqrt(2), 0).
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((n[0] + inv_sqrt2).abs() < 1e-3);
+        assert!((n[1] - inv_sqrt2).abs() < 1e-3);
+        assert!(n[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn push_smooth_quad_preserves_distinct_per_vertex_normals() {
+        let mut buf = MeshBuffer::new();
+        let normals = [
+            [0.0, 1.0, 0.0],
+            [0.1, 0.99, 0.0],
+            [-0.1, 0.99, 0.0],
+            [0.0, 0.99, 0.1],
+        ];
+        buf.push_smooth_quad(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+            ],
+            normals,
+            presets::TOPSOIL,
+        );
+        assert_eq!(buf.vertices.len(), 4);
+        assert_eq!(buf.triangle_count(), 2);
+        for (v, expected) in buf.vertices.iter().zip(normals) {
+            assert!((v.normal[0] - expected[0]).abs() < 1e-5);
+            assert!((v.normal[1] - expected[1]).abs() < 1e-5);
+            assert!((v.normal[2] - expected[2]).abs() < 1e-5);
+        }
     }
 }
