@@ -79,11 +79,15 @@ pub struct CollapseConfig {
     /// cohesion `1.0`. Materials with cohesion `c` support up to
     /// `floor(c * max_cohesion_span)` columns from a grounded column.
     pub max_cohesion_span: usize,
-    /// When `true`, collapsed material settles onto the floor directly beneath
-    /// the air gap (conserving mass) in addition to emitting [`CollapseEvent`].
+    /// When `true`, collapsed material settles onto the floor beneath the air
+    /// gap (conserving mass) in addition to emitting [`CollapseEvent`].
     /// When `false`, the collapsed interval is removed so a host physics engine
     /// can spawn rigid-body debris instead.
     pub settle_as_rubble: bool,
+    /// Fraction of collapsed rubble thickness in `[0.0, 1.0]` dispersed to
+    /// lower 4-connected neighbors around the landing column to form a natural
+    /// talus cone. `0.0` stacks all rubble directly on the impact column.
+    pub rubble_spread: f32,
 }
 
 impl Default for CollapseConfig {
@@ -91,6 +95,7 @@ impl Default for CollapseConfig {
         Self {
             max_cohesion_span: 6,
             settle_as_rubble: true,
+            rubble_spread: 0.45,
         }
     }
 }
@@ -441,19 +446,7 @@ pub fn resolve_overhang_collapse_with_moisture<
         });
 
         if config.settle_as_rubble {
-            let floor_y = world.column(cx, cz).map_or(0.0, |col| {
-                col.intervals()
-                    .iter()
-                    .filter(|lower| lower.y_max <= iv.y_min + INTERVAL_EPSILON)
-                    .map(|lower| lower.y_max)
-                    .next_back()
-                    .unwrap_or(0.0)
-            });
-            world.column_mut(cx, cz).insert_material(
-                floor_y,
-                floor_y + iv.thickness(),
-                iv.material,
-            );
+            settle_rubble_talus(world, cx, cz, iv, config.rubble_spread);
         }
 
         collapsed_intervals += 1;
@@ -461,6 +454,85 @@ pub fn resolve_overhang_collapse_with_moisture<
     }
 
     (collapsed_intervals, collapsed_volume)
+}
+
+/// Returns `(floor_y, headroom)` for the highest surface in column `(cx, cz)`
+/// at or below `ceiling_y`, along with the vertical clearance before any solid
+/// interval above it.
+fn floor_and_headroom_below(world: &TerrainWorld, cx: i32, cz: i32, ceiling_y: f32) -> (f32, f32) {
+    let Some(col) = world.column(cx, cz) else {
+        return (0.0, f32::INFINITY);
+    };
+    let mut floor_y = 0.0_f32;
+    let mut next_ceiling = f32::INFINITY;
+    for iv in col.intervals() {
+        if iv.y_max <= ceiling_y + INTERVAL_EPSILON {
+            floor_y = iv.y_max;
+        } else {
+            next_ceiling = iv.y_min;
+            break;
+        }
+    }
+    (floor_y, (next_ceiling - floor_y).max(0.0))
+}
+
+/// Settles a collapsed interval onto the floor beneath `(cx, cz)` and disperses
+/// up to `spread_fraction` of its thickness onto lower 4-connected neighbors
+/// proportionally to their height drop, strictly conserving 100% of volume.
+fn settle_rubble_talus(
+    world: &mut TerrainWorld,
+    cx: i32,
+    cz: i32,
+    iv: Interval,
+    spread_fraction: f32,
+) {
+    let thickness = iv.thickness();
+    let (center_floor, _) = floor_and_headroom_below(world, cx, cz, iv.y_min);
+    let spread = spread_fraction.clamp(0.0, 1.0);
+
+    let mut dispersed = 0.0_f32;
+    if spread > 0.0 {
+        let impact_peak = center_floor + thickness;
+        let mut targets: [(i32, i32, f32, f32, f32); 4] = [(0, 0, 0.0, 0.0, 0.0); 4];
+        let mut count = 0usize;
+        let mut total_drop = 0.0_f32;
+
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = cx + dx;
+            let nz = cz + dz;
+            let (n_floor, headroom) = floor_and_headroom_below(world, nx, nz, iv.y_min);
+            let drop = impact_peak - n_floor;
+            if drop > INTERVAL_EPSILON && headroom > INTERVAL_EPSILON {
+                targets[count] = (nx, nz, n_floor, headroom, drop);
+                count += 1;
+                total_drop += drop;
+            }
+        }
+
+        if count > 0 && total_drop > INTERVAL_EPSILON {
+            let desired_spread = thickness * spread;
+            for &(nx, nz, n_floor, headroom, drop) in &targets[..count] {
+                let share = (desired_spread * (drop / total_drop))
+                    .min(headroom)
+                    .min(drop);
+                if share > INTERVAL_EPSILON {
+                    world
+                        .column_mut(nx, nz)
+                        .insert_material(n_floor, n_floor + share, iv.material);
+                    dispersed += share;
+                }
+            }
+        }
+    }
+
+    let center_thickness = (thickness - dispersed).max(0.0);
+    if center_thickness > INTERVAL_EPSILON {
+        world.column_mut(cx, cz).insert_material(
+            center_floor,
+            center_floor + center_thickness,
+            iv.material,
+        );
+    }
 }
 
 /// Identifies intervals in `target_set` that exceed their material's effective
@@ -788,6 +860,7 @@ mod tests {
             CollapseConfig {
                 max_cohesion_span: 6,
                 settle_as_rubble: false,
+                ..CollapseConfig::default()
             },
             &mut events,
         );
@@ -910,5 +983,72 @@ mod tests {
 
         assert_eq!(dry_collapsed, 0, "dry clay arch should hold");
         assert!(wet_collapsed > 0, "saturated clay arch should collapse");
+    }
+
+    #[test]
+    fn collapsed_overhang_spreads_into_talus_cone_and_conserves_mass() {
+        let build = || {
+            let mut w = TerrainWorld::default();
+            for z in 0..16 {
+                for x in 0..16 {
+                    w.column_mut(x, z).insert_material(0.0, 2.0, presets::SAND);
+                }
+            }
+            // Detached sand overhang suspended at [6.0, 10.0] above a flat 2.0 floor.
+            w.column_mut(8, 8).insert_material(6.0, 10.0, presets::SAND);
+            let dirty = w.take_dirty_chunks();
+            (w, dirty)
+        };
+
+        let (mut spire_world, spire_dirty) = build();
+        let (mut talus_world, talus_dirty) = build();
+        let volume_before = total_world_volume(&talus_world);
+
+        let mut spire_events = Vec::new();
+        let mut talus_events = Vec::new();
+
+        let (spire_count, _) = resolve_overhang_collapse(
+            &mut spire_world,
+            &spire_dirty,
+            CollapseConfig {
+                rubble_spread: 0.0,
+                ..CollapseConfig::default()
+            },
+            &mut spire_events,
+        );
+        let (talus_count, _) = resolve_overhang_collapse(
+            &mut talus_world,
+            &talus_dirty,
+            CollapseConfig::default(),
+            &mut talus_events,
+        );
+
+        assert_eq!(spire_count, 1);
+        assert_eq!(talus_count, 1);
+
+        let volume_after = total_world_volume(&talus_world);
+        assert!(
+            (volume_before - volume_after).abs() < 1e-3,
+            "talus spread must conserve volume: before={volume_before}, after={volume_after}"
+        );
+
+        let spire_peak = spire_world.column(8, 8).unwrap().top_height().unwrap();
+        let talus_peak = talus_world.column(8, 8).unwrap().top_height().unwrap();
+        assert!(
+            talus_peak < spire_peak,
+            "talus cone should have a lower peak than a single-column spire: talus={talus_peak}, spire={spire_peak}"
+        );
+
+        for (nx, nz) in [(7, 8), (9, 8), (8, 7), (8, 9)] {
+            let neighbor_h = talus_world.column(nx, nz).unwrap().top_height().unwrap();
+            assert!(
+                neighbor_h > 2.0 + INTERVAL_EPSILON,
+                "neighbor ({nx}, {nz}) should receive talus rubble, got {neighbor_h}"
+            );
+            assert!(
+                neighbor_h < talus_peak,
+                "talus skirt ({neighbor_h}) should stay below center peak ({talus_peak})"
+            );
+        }
     }
 }

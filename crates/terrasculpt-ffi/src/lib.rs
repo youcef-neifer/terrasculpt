@@ -295,6 +295,7 @@ pub unsafe extern "C" fn terrasculpt_world_step_mechanics_dirty(
         CollapseConfig {
             max_cohesion_span,
             settle_as_rubble,
+            ..CollapseConfig::default()
         },
         &mut hook,
     );
