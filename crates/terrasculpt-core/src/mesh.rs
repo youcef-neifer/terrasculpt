@@ -549,13 +549,22 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
                 config.stitch_threshold,
                 is_top,
             );
+            let [c0, c1, c2, c3] = horizontal_corner_offsets(
+                world,
+                (cx, cz),
+                step_i,
+                hs,
+                config.stitch_threshold,
+                is_top,
+                config.wall_smoothing,
+            );
             if is_top {
                 sink.push_blended_quad(
                     [
-                        [x0, hs[0], z0],
-                        [x0, hs[1], z1],
-                        [x1, hs[2], z1],
-                        [x1, hs[3], z0],
+                        [x0 + c0[0], hs[0], z0 + c0[1]],
+                        [x0 + c1[0], hs[1], z1 + c1[1]],
+                        [x1 + c2[0], hs[2], z1 + c2[1]],
+                        [x1 + c3[0], hs[3], z0 + c3[1]],
                     ],
                     ns,
                     material,
@@ -565,10 +574,10 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
             } else {
                 sink.push_blended_quad(
                     [
-                        [x0, hs[0], z0],
-                        [x1, hs[3], z0],
-                        [x1, hs[2], z1],
-                        [x0, hs[1], z1],
+                        [x0 + c0[0], hs[0], z0 + c0[1]],
+                        [x1 + c3[0], hs[3], z0 + c3[1]],
+                        [x1 + c2[0], hs[2], z1 + c2[1]],
+                        [x0 + c1[0], hs[1], z1 + c1[1]],
                     ],
                     [ns[0], ns[3], ns[2], ns[1]],
                     material,
@@ -579,6 +588,58 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
             Some(hs)
         }
     }
+}
+
+/// Computes XZ wall-bevel corner offsets for the 4 corners of a horizontal quad
+/// so sheer cliff and cave rims stay watertight with smoothed side walls while
+/// smooth continuous slopes remain unshifted.
+fn horizontal_corner_offsets(
+    world: &TerrainWorld,
+    column: (i32, i32),
+    step: i32,
+    hs: [f32; 4],
+    stitch_threshold: f32,
+    is_top: bool,
+    strength: f32,
+) -> [[f32; 2]; 4] {
+    let (cx, cz) = column;
+    let s = strength.clamp(0.0, 0.35);
+    if s <= 0.0 {
+        return [[0.0, 0.0]; 4];
+    }
+    let scale = s * world.cell_size();
+    let corners = [
+        (cx, cz, hs[0]),
+        (cx, cz + step, hs[1]),
+        (cx + step, cz + step, hs[2]),
+        (cx + step, cz, hs[3]),
+    ];
+    let mut out = [[0.0_f32; 2]; 4];
+    for (i, (vx, vz, h)) in corners.into_iter().enumerate() {
+        if is_top {
+            let solid = |x: i32, z: i32| {
+                world.column(x, z).is_some_and(|col| {
+                    col.query_at_y(h - WALL_PROBE_EPS).is_some()
+                        || closest_exposed_elevation(col, h, stitch_threshold, true).is_some()
+                })
+            };
+            let nw = solid(vx - 1, vz - 1);
+            let ne = solid(vx, vz - 1);
+            let sw = solid(vx - 1, vz);
+            let se = solid(vx, vz);
+            let count = u8::from(nw) + u8::from(ne) + u8::from(sw) + u8::from(se);
+            let sx = f32::from(ne) + f32::from(se) - f32::from(nw) - f32::from(sw);
+            let sz = f32::from(sw) + f32::from(se) - f32::from(nw) - f32::from(ne);
+            out[i] = match count {
+                1 => [sx * scale, sz * scale],
+                3 => [-sx * scale, -sz * scale],
+                _ => [0.0, 0.0],
+            };
+        } else {
+            out[i] = sample_wall_corner_offset(world, vx, vz, h - WALL_PROBE_EPS, s);
+        }
+    }
+    out
 }
 
 /// Geometry descriptor for one of the 4 vertical column edges.
@@ -778,17 +839,67 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         return;
     }
 
-    sink.push_quad(
+    push_smoothed_side_quad(
+        world,
+        sink,
+        edge,
+        [y0_a, y0_b, y1_b, y1_a],
+        material,
+        config.wall_smoothing,
+    );
+}
+
+/// Emits a vertical side quad with optional XZ corner bevel relaxation and
+/// smooth per-vertex horizontal normals.
+fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
+    world: &TerrainWorld,
+    sink: &mut S,
+    edge: &SideEdge,
+    ys: [f32; 4],
+    material: MaterialId,
+    wall_smoothing: f32,
+) {
+    let [xa, za] = edge.p_a;
+    let [xb, zb] = edge.p_b;
+    let [y0_a, y0_b, y1_b, y1_a] = ys;
+
+    let probe_y0_a = y0_a + WALL_PROBE_EPS;
+    let probe_y0_b = y0_b + WALL_PROBE_EPS;
+    let probe_y1_b = y1_b - WALL_PROBE_EPS;
+    let probe_y1_a = y1_a - WALL_PROBE_EPS;
+
+    let o_a0 = sample_wall_corner_offset(world, edge.v_a.0, edge.v_a.1, probe_y0_a, wall_smoothing);
+    let o_b0 = sample_wall_corner_offset(world, edge.v_b.0, edge.v_b.1, probe_y0_b, wall_smoothing);
+    let o_b1 = sample_wall_corner_offset(world, edge.v_b.0, edge.v_b.1, probe_y1_b, wall_smoothing);
+    let o_a1 = sample_wall_corner_offset(world, edge.v_a.0, edge.v_a.1, probe_y1_a, wall_smoothing);
+
+    let normals = if wall_smoothing > 0.0 {
         [
-            [xa, y0_a, za],
-            [xb, y0_b, zb],
-            [xb, y1_b, zb],
-            [xa, y1_a, za],
+            sample_wall_corner_normal(world, edge.v_a.0, edge.v_a.1, probe_y0_a, edge.normal),
+            sample_wall_corner_normal(world, edge.v_b.0, edge.v_b.1, probe_y0_b, edge.normal),
+            sample_wall_corner_normal(world, edge.v_b.0, edge.v_b.1, probe_y1_b, edge.normal),
+            sample_wall_corner_normal(world, edge.v_a.0, edge.v_a.1, probe_y1_a, edge.normal),
+        ]
+    } else {
+        [edge.normal; 4]
+    };
+
+    sink.push_smooth_quad(
+        [
+            [xa + o_a0[0], y0_a, za + o_a0[1]],
+            [xb + o_b0[0], y0_b, zb + o_b0[1]],
+            [xb + o_b1[0], y1_b, zb + o_b1[1]],
+            [xa + o_a1[0], y1_a, za + o_a1[1]],
         ],
-        edge.normal,
+        normals,
         material,
     );
 }
+
+/// Vertical probe offset (in world units) used to sample solid occupancy just
+/// inside a vertical wall or beneath/above a horizontal surface cap so adjacent
+/// faces share identical corner relaxation offsets.
+const WALL_PROBE_EPS: f32 = 0.05;
 
 /// Computes the vertical sub-spans of `[y_min, y_max]` not occluded by
 /// `neighbor` and invokes `emit(span_min, span_max)` for each exposed slice.
@@ -2128,5 +2239,73 @@ mod tests {
         let flat_n = sample_wall_corner_normal(&flat, 4, 4, 4.0, [0.0, 0.0, 1.0]);
         assert!((flat_n[0] - 1.0).abs() < 1e-4);
         assert!(flat_n[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_mode_bevels_carved_cave_walls_with_diagonal_normals() {
+        let mut world = TerrainWorld::default();
+        for z in 0..16 {
+            for x in 0..16 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 12.0, presets::GRANITE);
+            }
+        }
+        // Carve a roughly circular vertical shaft at (8, 8) radius 3.2.
+        for z in 4..=12 {
+            for x in 4..=12 {
+                let dx = x - 8;
+                let dz = z - 8;
+                if dx * dx + dz * dz <= 10 {
+                    let _ = world.column_mut(x, z).carve_range(2.0, 9.0);
+                }
+            }
+        }
+
+        let smoothed = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+        let unsmoothed = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth().with_wall_smoothing(0.0),
+        );
+
+        let smooth_wall_verts: Vec<&MeshVertex> = smoothed
+            .vertices
+            .iter()
+            .filter(|v| v.normal[1].abs() < 0.1)
+            .collect();
+        assert_ne!(smooth_wall_verts.len(), 0);
+
+        // Smoothed shaft walls must have both diagonal normals and fractional XZ bevels.
+        assert!(
+            smooth_wall_verts
+                .iter()
+                .any(|v| v.normal[0].abs() > 0.5 && v.normal[2].abs() > 0.5),
+            "expected smooth diagonal normals on circular cave wall"
+        );
+        assert!(
+            smooth_wall_verts
+                .iter()
+                .any(|v| v.position[0].fract().abs() > 0.1 && v.position[2].fract().abs() > 0.1),
+            "expected beveled XZ coordinates on circular cave wall"
+        );
+
+        // With wall_smoothing = 0.0, all vertical wall normals stay axis-aligned.
+        let unsmoothed_wall_verts: Vec<&MeshVertex> = unsmoothed
+            .vertices
+            .iter()
+            .filter(|v| v.normal[1].abs() < 0.1)
+            .collect();
+        assert_ne!(unsmoothed_wall_verts.len(), 0);
+        assert!(
+            unsmoothed_wall_verts
+                .iter()
+                .all(|v| v.normal[0].abs() < 1e-4 || v.normal[2].abs() < 1e-4),
+            "wall_smoothing = 0.0 should keep wall normals axis-aligned"
+        );
     }
 }
