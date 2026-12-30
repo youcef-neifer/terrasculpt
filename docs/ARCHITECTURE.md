@@ -81,10 +81,11 @@ Inspired by multiscale earthmoving models, physical relaxation runs **only in th
 3. **Abstract moisture coupling (`MoistureField`):** Callers can supply any spatial moisture source (rainfall maps, rivers, groundwater) via `MoistureField::sample(x, y, z) -> f32` (with built-in `UniformMoisture` and `WaterTableMoisture`) to `relax_slumping_with_moisture`, `resolve_overhang_collapse_with_moisture`, and `step_mechanics_with_moisture`. Default dry entry points delegate to `UniformMoisture::DRY`.
 
 ### 3.5 Engine-Agnostic Surface Extraction & Queries
-- **`MeshSink` / `MeshBuffer`:** Outputs standard indexed triangle buffers (`MeshVertex` with `position`, `normal`, `material`, `secondary_material`, `material_blend`, plus triangle `indices`) per dirty chunk.
+- **`MeshSink` / `MeshBuffer`:** Outputs standard indexed triangle buffers (`MeshVertex` with `position`, `normal`, `material`, `blend_material`, `blend_weight`, plus triangle `indices`) per dirty chunk.
 - **Extraction modes (`MeshingConfig`):**
-  - `MeshExtractionMode::Smooth` (default): Connected-component corner height clustering across neighboring columns (preserving sharp cliff discontinuities and cave ceilings), smooth area-weighted per-vertex normals, and multi-strata slope fin suppression.
-  - `MeshExtractionMode::Blocky`: Direct flat-topped column faces for debugging or stylized rendering.
+  - `MeshExtractionMode::Smooth`: Connected-component corner height clustering across neighboring columns (preserving sharp cliff discontinuities and cave ceilings), smooth finite-difference per-vertex normals, multi-strata slope fin suppression, and horizontal XZ wall corner beveling (`wall_smoothing`, default `0.25`) with smooth per-vertex diagonal wall normals so carved caves and quarry cliffs avoid 90-degree staircase edges while remaining watertight.
+  - `MeshExtractionMode::Stepped`: Direct flat-topped column faces for debugging or stylized rendering.
+- **Power-of-two Chunk LOD & mixed-LOD border skirts:** `MeshingConfig::with_lod(0..=MAX_MESH_LOD)` steps extraction by `1, 2, 4, 8, or 16` columns per chunk with LOD-strided corner/normal sampling and exact equal-LOD border alignment. Optional downward perimeter skirts (`MeshingConfig::with_border_skirt(depth)`) hide T-junction cracks where adjacent chunks are extracted at different LODs.
 - **Non-uniform material blending:** Deterministic 2D value noise and multi-octave fBm (`math::value_noise_2d`, `math::fbm_2d`) modulate per-corner secondary material weights so transitions between adjacent strata follow organic, irregular boundaries without per-column sawtooth artifacts.
 - **Spatial queries:** `sample_material(x, y, z)`, `is_solid(x, y, z)`, `surface_height(x, z)`, `aabb_intersects_solid(min, max)`, and `raycast(origin, dir, max_dist)` for interactive brush targeting and collision integration.
 
@@ -92,7 +93,7 @@ Inspired by multiscale earthmoving models, physical relaxation runs **only in th
 
 ## 4. Workspace Layout & Language Strategy
 
-TerraSculpt is implemented once in **Rust** for memory safety, data-race-free parallel chunk processing, and clean cross-compilation (including WebAssembly), and exposed to C/C++ and game engines via a thin FFI crate:
+TerraSculpt is implemented once in **Rust** for memory safety, data-race-free parallel chunk processing, and clean cross-compilation (including WebAssembly), and exposed to C/C++ and game engines via a thin FFI crate (`TsMeshingConfig`, `TsWaterTableConfig`, `TsVertex` material blend weights, `terrasculpt_world_extract_chunk_mesh_with_config`, and `terrasculpt_world_step_mechanics_dirty_with_water_table`):
 
 ```text
 terrasculpt/
@@ -108,7 +109,7 @@ terrasculpt/
 └── crates/
     ├── terrasculpt-core/   # Pure Rust core library (no GPU/renderer deps)
     │   └── examples/
-    │       └── showcase.rs # Generates .obj/.mtl + interactive WebGL viewer
+    │       └── showcase.rs # Generates 64x64 @ 0.5m .obj/.mtl + procedural triplanar WebGL viewer
     └── terrasculpt-ffi/    # C ABI cdylib/staticlib crate
 ```
 
