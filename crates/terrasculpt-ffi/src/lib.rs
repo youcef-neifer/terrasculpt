@@ -9,8 +9,8 @@ use std::ptr;
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialId,
     MaterialRegistry, MeshExtractionMode, MeshingConfig, NoopMechanicsHook, RaiseBrush,
-    SlumpConfig, TerrainWorld, Vec3, extract_chunk_mesh_buffer_with_config, raycast,
-    step_mechanics,
+    SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture, extract_chunk_mesh_buffer_with_config,
+    raycast, step_mechanics, step_mechanics_with_moisture,
 };
 
 /// Current C ABI version number.
@@ -163,6 +163,16 @@ pub struct TsMechanicsReport {
     pub collapsed_intervals: usize,
     /// Total earth volume detached by overhang collapse.
     pub collapsed_volume: f32,
+}
+
+/// C-compatible groundwater table moisture configuration.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TsWaterTableConfig {
+    /// World-space elevation at or below which ground is fully saturated (`1.0`).
+    pub water_level: f32,
+    /// Height above `water_level` over which capillary moisture decays to `0.0`.
+    pub capillary_height: f32,
 }
 
 /// Returns the `TerraSculpt` C ABI version.
@@ -362,6 +372,54 @@ pub unsafe extern "C" fn terrasculpt_world_step_mechanics_dirty(
             settle_as_rubble,
             ..CollapseConfig::default()
         },
+        &mut hook,
+    );
+    TsMechanicsReport {
+        slumped_volume: report.slumped_volume,
+        collapsed_intervals: report.collapsed_intervals,
+        collapsed_volume: report.collapsed_volume,
+    }
+}
+
+/// Runs moisture-aware overhang collapse (with configurable talus `rubble_spread`)
+/// and angle-of-repose slumping on all currently dirty chunks using a groundwater
+/// table moisture field, draining the dirty set.
+///
+/// # Safety
+///
+/// `world` must be a valid non-null pointer to a live [`TsWorld`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn terrasculpt_world_step_mechanics_dirty_with_water_table(
+    world: *mut TsWorld,
+    slump_iterations: usize,
+    max_cohesion_span: usize,
+    settle_as_rubble: bool,
+    rubble_spread: f32,
+    water_table: TsWaterTableConfig,
+) -> TsMechanicsReport {
+    // SAFETY: Caller guarantees `world` is valid when non-null.
+    let Some(w) = (unsafe { world.as_mut() }) else {
+        return TsMechanicsReport::default();
+    };
+    let dirty = w.inner.take_dirty_chunks();
+    let mut hook = NoopMechanicsHook;
+    let moisture = WaterTableMoisture {
+        water_level: water_table.water_level,
+        capillary_height: water_table.capillary_height,
+    };
+    let report = step_mechanics_with_moisture(
+        &mut w.inner,
+        &dirty,
+        SlumpConfig {
+            iterations: slump_iterations,
+            ..SlumpConfig::default()
+        },
+        CollapseConfig {
+            max_cohesion_span,
+            settle_as_rubble,
+            rubble_spread,
+        },
+        &moisture,
         &mut hook,
     );
     TsMechanicsReport {
@@ -693,6 +751,57 @@ mod tests {
             terrasculpt_mesh_free(lod0);
             terrasculpt_mesh_free(lod1);
             terrasculpt_mesh_free(lod1_skirt);
+            terrasculpt_world_free(world);
+        }
+    }
+
+    #[test]
+    fn ffi_water_table_mechanics_collapses_saturated_clay_arch() {
+        let world = terrasculpt_world_new(1.0);
+        assert!(!world.is_null());
+
+        unsafe {
+            for z in 0..16 {
+                for x in 0..16 {
+                    terrasculpt_world_insert_column_material(
+                        world,
+                        x,
+                        z,
+                        0.0,
+                        10.0,
+                        presets::CLAY.raw(),
+                    );
+                }
+            }
+            // Carve a wide underground chamber beneath clay so saturation weakens cohesion.
+            let carved = terrasculpt_world_carve_sphere(
+                world,
+                TsVec3 {
+                    x: 8.0,
+                    y: 4.5,
+                    z: 8.0,
+                },
+                3.5,
+                false,
+            );
+            assert!(carved > 0.0);
+
+            let report = terrasculpt_world_step_mechanics_dirty_with_water_table(
+                world,
+                4,
+                6,
+                true,
+                0.45,
+                TsWaterTableConfig {
+                    water_level: 12.0,
+                    capillary_height: 3.0,
+                },
+            );
+            assert!(
+                report.collapsed_intervals > 0 && report.collapsed_volume > 0.0,
+                "expected saturated clay ceiling to collapse, got {report:?}"
+            );
+
             terrasculpt_world_free(world);
         }
     }
