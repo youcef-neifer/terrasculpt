@@ -43,16 +43,54 @@ int main() {
     assert(hit->material_id == terrasculpt::presets::Granite);
     assert(hit->normal.y < -0.9f);
 
-    // Extract chunk mesh and verify geometry was generated.
-    const auto mesh = world.extract_chunk_mesh(0, 0);
+    // Extract smooth LOD 0 and LOD 1 meshes and verify geometry, LOD reduction,
+    // border skirts, and secondary material blend weights.
+    const auto smooth_cfg = terrasculpt::smooth_meshing_config();
+    const auto mesh = world.extract_chunk_mesh(0, 0, smooth_cfg);
     assert(!mesh.empty());
     assert(mesh.vertex_count() > 0);
     assert(mesh.index_count() % 3 == 0);
     assert(mesh.vertices() != nullptr);
     assert(mesh.indices() != nullptr);
 
+    auto lod1_cfg = smooth_cfg;
+    lod1_cfg.lod = 1;
+    const auto lod1_mesh = world.extract_chunk_mesh(0, 0, lod1_cfg);
+    assert(!lod1_mesh.empty());
+    assert(lod1_mesh.index_count() < mesh.index_count());
+
+    auto skirt_cfg = lod1_cfg;
+    skirt_cfg.border_skirt_depth = 2.0f;
+    const auto skirt_mesh = world.extract_chunk_mesh(0, 0, skirt_cfg);
+    assert(skirt_mesh.index_count() > lod1_mesh.index_count());
+
+    bool found_blended = false;
+    for (size_t i = 0; i < mesh.vertex_count(); ++i) {
+        const auto &v = mesh.vertices()[i];
+        if (v.blend_weight > 0.0f && v.blend_material_id != v.material_id) {
+            found_blended = true;
+            break;
+        }
+    }
+    assert(found_blended);
+
+    // Exercise moisture-aware mechanics with a high water table on a clay cavern.
+    terrasculpt::World wet_world(1.0f);
+    for (int32_t z = 0; z < 16; ++z) {
+        for (int32_t x = 0; x < 16; ++x) {
+            wet_world.insert_column_material(x, z, 0.0f, 10.0f, terrasculpt::presets::Clay);
+        }
+    }
+    assert(wet_world.carve_sphere({8.0f, 4.5f, 8.0f}, 3.5f, false) > 0.0f);
+    const auto wet_report =
+        wet_world.step_mechanics_dirty_with_water_table({12.0f, 3.0f}, 4, 6, true, 0.45f);
+    assert(wet_report.collapsed_intervals > 0);
+    assert(wet_report.collapsed_volume > 0.0f);
+
     std::cout << "TerraSculpt C++ smoke test passed: "
-              << mesh.vertex_count() << " vertices, "
-              << (mesh.index_count() / 3) << " triangles.\n";
+              << mesh.vertex_count() << " smooth verts ("
+              << (mesh.index_count() / 3) << " tris at LOD0, "
+              << (lod1_mesh.index_count() / 3) << " tris at LOD1), "
+              << wet_report.collapsed_intervals << " wet clay collapses.\n";
     return 0;
 }
