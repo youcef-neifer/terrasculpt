@@ -70,6 +70,11 @@ typedef struct TsMechanicsReport {
     float collapsed_volume;
 } TsMechanicsReport;
 
+typedef struct TsWaterTableConfig {
+    float water_level;
+    float capillary_height;
+} TsWaterTableConfig;
+
 /* ABI version */
 uint32_t terrasculpt_abi_version(void);
 
@@ -120,6 +125,14 @@ TsMechanicsReport terrasculpt_world_step_mechanics_dirty(
     size_t slump_iterations,
     size_t max_cohesion_span,
     bool settle_as_rubble);
+
+TsMechanicsReport terrasculpt_world_step_mechanics_dirty_with_water_table(
+    TsWorld *world,
+    size_t slump_iterations,
+    size_t max_cohesion_span,
+    bool settle_as_rubble,
+    float rubble_spread,
+    TsWaterTableConfig water_table);
 
 /* Spatial queries */
 bool terrasculpt_world_is_solid(const TsWorld *world, float x, float y, float z);
