@@ -27,8 +27,14 @@ inline constexpr uint16_t Bedrock = TS_MATERIAL_BEDROCK;
 
 using Vec3 = TsVec3;
 using Vertex = TsVertex;
+using MeshingConfig = TsMeshingConfig;
 using RaycastHit = TsRaycastHit;
 using MechanicsReport = TsMechanicsReport;
+using WaterTableConfig = TsWaterTableConfig;
+
+[[nodiscard]] inline MeshingConfig smooth_meshing_config() noexcept {
+    return terrasculpt_meshing_config_smooth();
+}
 
 /// RAII wrapper owning an extracted chunk mesh buffer.
 class MeshBuffer {
@@ -151,6 +157,21 @@ public:
             handle_, slump_iterations, max_cohesion_span, settle_as_rubble);
     }
 
+    MechanicsReport step_mechanics_dirty_with_water_table(
+        WaterTableConfig water_table,
+        size_t slump_iterations = 4,
+        size_t max_cohesion_span = 6,
+        bool settle_as_rubble = true,
+        float rubble_spread = 0.45f) noexcept {
+        return terrasculpt_world_step_mechanics_dirty_with_water_table(
+            handle_,
+            slump_iterations,
+            max_cohesion_span,
+            settle_as_rubble,
+            rubble_spread,
+            water_table);
+    }
+
     [[nodiscard]] bool is_solid(float x, float y, float z) const noexcept {
         return terrasculpt_world_is_solid(handle_, x, y, z);
     }
@@ -168,6 +189,14 @@ public:
 
     [[nodiscard]] MeshBuffer extract_chunk_mesh(int32_t chunk_x, int32_t chunk_z) const noexcept {
         return MeshBuffer(terrasculpt_world_extract_chunk_mesh(handle_, chunk_x, chunk_z));
+    }
+
+    [[nodiscard]] MeshBuffer extract_chunk_mesh(
+        int32_t chunk_x,
+        int32_t chunk_z,
+        MeshingConfig config) const noexcept {
+        return MeshBuffer(
+            terrasculpt_world_extract_chunk_mesh_with_config(handle_, chunk_x, chunk_z, config));
     }
 
     void reset() noexcept {
