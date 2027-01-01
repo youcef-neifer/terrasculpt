@@ -638,13 +638,15 @@ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
 gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, IDATA, gl.STATIC_DRAW);
 
 const WATER_Y = {water_level};
+const WATER_MIN = 0.05;
+const WATER_MAX = 31.95;
 const WATER_DATA = new Float32Array([
-  0,  WATER_Y, 0,  0, 1, 0,  0.18, 0.62, 0.85,
-  32, WATER_Y, 0,  0, 1, 0,  0.18, 0.62, 0.85,
-  32, WATER_Y, 32, 0, 1, 0,  0.18, 0.62, 0.85,
-  0,  WATER_Y, 0,  0, 1, 0,  0.18, 0.62, 0.85,
-  32, WATER_Y, 32, 0, 1, 0,  0.18, 0.62, 0.85,
-  0,  WATER_Y, 32, 0, 1, 0,  0.18, 0.62, 0.85,
+  WATER_MIN, WATER_Y, WATER_MIN, 0, 1, 0, 0.18, 0.62, 0.85,
+  WATER_MAX, WATER_Y, WATER_MIN, 0, 1, 0, 0.18, 0.62, 0.85,
+  WATER_MAX, WATER_Y, WATER_MAX, 0, 1, 0, 0.18, 0.62, 0.85,
+  WATER_MIN, WATER_Y, WATER_MIN, 0, 1, 0, 0.18, 0.62, 0.85,
+  WATER_MAX, WATER_Y, WATER_MAX, 0, 1, 0, 0.18, 0.62, 0.85,
+  WATER_MIN, WATER_Y, WATER_MAX, 0, 1, 0, 0.18, 0.62, 0.85,
 ]);
 const waterVbo = gl.createBuffer();
 gl.bindBuffer(gl.ARRAY_BUFFER, waterVbo);
