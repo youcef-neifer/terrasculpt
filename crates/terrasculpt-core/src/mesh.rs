@@ -549,22 +549,13 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
                 config.stitch_threshold,
                 is_top,
             );
-            let [c0, c1, c2, c3] = horizontal_corner_offsets(
-                world,
-                (cx, cz),
-                step_i,
-                hs,
-                config.stitch_threshold,
-                is_top,
-                config.wall_smoothing,
-            );
             if is_top {
                 sink.push_blended_quad(
                     [
-                        [x0 + c0[0], hs[0], z0 + c0[1]],
-                        [x0 + c1[0], hs[1], z1 + c1[1]],
-                        [x1 + c2[0], hs[2], z1 + c2[1]],
-                        [x1 + c3[0], hs[3], z0 + c3[1]],
+                        [x0, hs[0], z0],
+                        [x0, hs[1], z1],
+                        [x1, hs[2], z1],
+                        [x1, hs[3], z0],
                     ],
                     ns,
                     material,
@@ -574,10 +565,10 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
             } else {
                 sink.push_blended_quad(
                     [
-                        [x0 + c0[0], hs[0], z0 + c0[1]],
-                        [x1 + c3[0], hs[3], z0 + c3[1]],
-                        [x1 + c2[0], hs[2], z1 + c2[1]],
-                        [x0 + c1[0], hs[1], z1 + c1[1]],
+                        [x0, hs[0], z0],
+                        [x1, hs[3], z0],
+                        [x1, hs[2], z1],
+                        [x0, hs[1], z1],
                     ],
                     [ns[0], ns[3], ns[2], ns[1]],
                     material,
@@ -588,92 +579,6 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
             Some(hs)
         }
     }
-}
-
-/// Computes the XZ bevel offset for a corner `(vx, vz)` lying on a horizontal
-/// surface (`is_top == true`) or cave ceiling (`is_top == false`) at elevation
-/// `h`, keeping smooth continuous slopes unshifted while matching sheer cliff
-/// and cave walls watertightly.
-fn sample_surface_rim_offset(
-    world: &TerrainWorld,
-    vx: i32,
-    vz: i32,
-    h: f32,
-    stitch_threshold: f32,
-    is_top: bool,
-    strength: f32,
-) -> [f32; 2] {
-    let s = strength.clamp(0.0, 0.35);
-    if s <= 0.0 {
-        return [0.0, 0.0];
-    }
-    if !is_top {
-        return sample_wall_corner_offset(world, vx, vz, h - WALL_PROBE_EPS, s);
-    }
-    let scale = s * world.cell_size();
-    let solid = |x: i32, z: i32| {
-        world.column(x, z).is_some_and(|col| {
-            col.query_at_y(h - WALL_PROBE_EPS).is_some()
-                || closest_exposed_elevation(col, h, stitch_threshold, true).is_some()
-        })
-    };
-    let nw = solid(vx - 1, vz - 1);
-    let ne = solid(vx, vz - 1);
-    let sw = solid(vx - 1, vz);
-    let se = solid(vx, vz);
-    let count = u8::from(nw) + u8::from(ne) + u8::from(sw) + u8::from(se);
-    let sx = f32::from(ne) + f32::from(se) - f32::from(nw) - f32::from(sw);
-    let sz = f32::from(sw) + f32::from(se) - f32::from(nw) - f32::from(ne);
-    match count {
-        1 => [sx * scale, sz * scale],
-        3 => [-sx * scale, -sz * scale],
-        _ => [0.0, 0.0],
-    }
-}
-
-/// Computes XZ wall-bevel corner offsets for the 4 corners of a horizontal quad
-/// so sheer cliff and cave rims stay watertight with smoothed side walls while
-/// smooth continuous slopes remain unshifted.
-fn horizontal_corner_offsets(
-    world: &TerrainWorld,
-    column: (i32, i32),
-    step: i32,
-    hs: [f32; 4],
-    stitch_threshold: f32,
-    is_top: bool,
-    strength: f32,
-) -> [[f32; 2]; 4] {
-    let (cx, cz) = column;
-    [
-        sample_surface_rim_offset(world, cx, cz, hs[0], stitch_threshold, is_top, strength),
-        sample_surface_rim_offset(
-            world,
-            cx,
-            cz + step,
-            hs[1],
-            stitch_threshold,
-            is_top,
-            strength,
-        ),
-        sample_surface_rim_offset(
-            world,
-            cx + step,
-            cz + step,
-            hs[2],
-            stitch_threshold,
-            is_top,
-            strength,
-        ),
-        sample_surface_rim_offset(
-            world,
-            cx + step,
-            cz,
-            hs[3],
-            stitch_threshold,
-            is_top,
-            strength,
-        ),
-    ]
 }
 
 /// Geometry descriptor for one of the 4 vertical column edges.
@@ -807,70 +712,59 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
     let (span_bot, span_top, span_has_air_below) = span_bounds;
     let at_top = top_hs.is_some() && (iv_y_max - s1).abs() <= INTERVAL_EPSILON;
     let at_bot = bot_hs.is_some() && (s0 - iv_y_min).abs() <= INTERVAL_EPSILON;
-    let neighbor_threshold = config.stitch_threshold * config.lod_step() as f32;
-
-    // Suppress any exposed side sub-span (including multi-strata slices) that
-    // lies inside a height range already bridged smoothly by adjacent top
-    // surfaces or cave ceilings.
-    if let Some(ncol) = neighbor {
-        if let Some(ny) = closest_exposed_elevation(ncol, span_top, neighbor_threshold, true)
-            && ny <= span_top + INTERVAL_EPSILON
-            && s0 >= ny - INTERVAL_EPSILON
-            && s1 <= span_top + INTERVAL_EPSILON
-        {
-            return;
-        }
-        if span_has_air_below
-            && let Some(ny) = closest_exposed_elevation(ncol, span_bot, neighbor_threshold, false)
-            && ny >= span_bot - INTERVAL_EPSILON
-            && s0 >= span_bot - INTERVAL_EPSILON
-            && s1 <= ny + INTERVAL_EPSILON
-        {
-            return;
-        }
-    }
-
     let (span_top_a, span_top_b) = if let Some(hs) = top_hs {
         (hs[edge.corner_a], hs[edge.corner_b])
     } else {
         sample_edge_heights(world, edge, span_top, config.stitch_threshold, true)
     };
 
-    let (mut y1_a, mut y1_b, mut top_kind) = if at_top {
-        (span_top_a, span_top_b, WallEdgeKind::TopRim)
+    let neighbor_floor_ys = match check_side_wall_bridged(
+        world,
+        edge,
+        neighbor,
+        span_bounds,
+        (s0, s1),
+        (span_top_a, span_top_b),
+        config,
+    ) {
+        SideBridge::Suppressed => return,
+        SideBridge::Keep(floor_ys) => floor_ys,
+    };
+
+    let (mut y1_a, mut y1_b) = if at_top {
+        (span_top_a, span_top_b)
     } else if let Some(ncol) = neighbor
         && closest_exposed_elevation(ncol, s1, INTERVAL_EPSILON * 10.0, false).is_some()
     {
-        let (ya, yb) = sample_edge_heights(world, edge, s1, config.stitch_threshold, false);
-        (ya, yb, WallEdgeKind::CeilingRim)
+        sample_edge_heights(world, edge, s1, config.stitch_threshold, false)
     } else {
-        (s1, s1, WallEdgeKind::InteriorWall)
+        (s1, s1)
     };
 
-    let (mut y0_a, mut y0_b, mut bot_kind) = if let Some(hs) = bot_hs
+    let (mut y0_a, mut y0_b) = if let Some(hs) = bot_hs
         && at_bot
     {
-        (
-            hs[edge.corner_a],
-            hs[edge.corner_b],
-            WallEdgeKind::CeilingRim,
-        )
+        (hs[edge.corner_a], hs[edge.corner_b])
     } else if let Some(ncol) = neighbor
         && closest_exposed_elevation(ncol, s0, INTERVAL_EPSILON * 10.0, true).is_some()
     {
-        let (ya, yb) = sample_edge_heights(world, edge, s0, config.stitch_threshold, true);
-        (ya, yb, WallEdgeKind::TopRim)
+        sample_edge_heights(world, edge, s0, config.stitch_threshold, true)
     } else {
-        (s0, s0, WallEdgeKind::InteriorWall)
+        (s0, s0)
     };
+
+    if let Some((na, nb)) = neighbor_floor_ys
+        && !at_bot
+        && (y0_a < na || y0_b < nb)
+    {
+        y0_a = y0_a.max(na);
+        y0_b = y0_b.max(nb);
+    }
 
     // Never allow lower-stratum side walls to protrude above the column's
     // smoothed top surface (or below its smoothed cave ceiling).
-    if y1_a > span_top_a || y1_b > span_top_b {
-        y1_a = y1_a.min(span_top_a);
-        y1_b = y1_b.min(span_top_b);
-        top_kind = WallEdgeKind::TopRim;
-    }
+    y1_a = y1_a.min(span_top_a);
+    y1_b = y1_b.min(span_top_b);
     y0_a = y0_a.min(span_top_a);
     y0_b = y0_b.min(span_top_b);
 
@@ -880,11 +774,8 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         } else {
             sample_edge_heights(world, edge, span_bot, config.stitch_threshold, false)
         };
-        if y0_a < span_bot_a || y0_b < span_bot_b {
-            y0_a = y0_a.max(span_bot_a);
-            y0_b = y0_b.max(span_bot_b);
-            bot_kind = WallEdgeKind::CeilingRim;
-        }
+        y0_a = y0_a.max(span_bot_a);
+        y0_b = y0_b.max(span_bot_b);
         y1_a = y1_a.max(span_bot_a);
         y1_b = y1_b.max(span_bot_b);
     }
@@ -900,19 +791,92 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         sink,
         edge,
         [y0_a, y0_b, y1_b, y1_a],
-        (bot_kind, top_kind),
         material,
         config,
     );
 }
 
-/// Classification of a horizontal edge on a vertical wall quad so its XZ bevel
-/// offset matches the adjacent horizontal cap, floor, ceiling, or wall seam.
-#[derive(Clone, Copy)]
-enum WallEdgeKind {
-    TopRim,
-    CeilingRim,
-    InteriorWall,
+/// Result of checking whether an exposed vertical side sub-span is already
+/// bridged by smooth horizontal caps across `edge`.
+enum SideBridge {
+    Suppressed,
+    Keep(Option<(f32, f32)>),
+}
+
+/// Checks whether exposed side sub-span `[s0, s1]` is bridged smoothly by
+/// adjacent top surfaces or cave ceilings, returning `SideBridge::Suppressed`
+/// or the neighbor's smoothed floor edge heights when applicable.
+#[allow(clippy::cast_precision_loss)]
+fn check_side_wall_bridged(
+    world: &TerrainWorld,
+    edge: &SideEdge,
+    neighbor: Option<&ColumnStack>,
+    span_bounds: (f32, f32, bool),
+    sub_span: (f32, f32),
+    span_top_ys: (f32, f32),
+    config: MeshingConfig,
+) -> SideBridge {
+    let Some(ncol) = neighbor else {
+        return SideBridge::Keep(None);
+    };
+    let (span_bot, span_top, span_has_air_below) = span_bounds;
+    let (s0, s1) = sub_span;
+    let (span_top_a, span_top_b) = span_top_ys;
+    let neighbor_threshold = config.stitch_threshold * config.lod_step() as f32;
+
+    if let Some(ny) = closest_exposed_elevation(ncol, span_top, neighbor_threshold, true)
+        && ny <= span_top + INTERVAL_EPSILON
+        && s0 >= ny - INTERVAL_EPSILON
+        && s1 <= span_top + INTERVAL_EPSILON
+    {
+        let (na, nb) = sample_edge_heights(world, edge, ny, config.stitch_threshold, true);
+        if (na - span_top_a).abs() <= INTERVAL_EPSILON
+            && (nb - span_top_b).abs() <= INTERVAL_EPSILON
+        {
+            return SideBridge::Suppressed;
+        }
+        return SideBridge::Keep(Some((na, nb)));
+    }
+    if span_has_air_below
+        && let Some(ny) = closest_exposed_elevation(ncol, span_bot, neighbor_threshold, false)
+        && ny >= span_bot - INTERVAL_EPSILON
+        && s0 >= span_bot - INTERVAL_EPSILON
+        && s1 <= ny + INTERVAL_EPSILON
+    {
+        let (ba, bb) = sample_edge_heights(world, edge, span_bot, config.stitch_threshold, false);
+        let (na, nb) = sample_edge_heights(world, edge, ny, config.stitch_threshold, false);
+        if (na - ba).abs() <= INTERVAL_EPSILON && (nb - bb).abs() <= INTERVAL_EPSILON {
+            return SideBridge::Suppressed;
+        }
+    }
+    if let Some(ny) = highest_exposed_top_at_or_below(ncol, s0)
+        && (!span_has_air_below || ny >= span_bot - INTERVAL_EPSILON)
+    {
+        let (na, nb) = sample_edge_heights(world, edge, ny, config.stitch_threshold, true);
+        if (na - span_top_a).abs() <= INTERVAL_EPSILON
+            && (nb - span_top_b).abs() <= INTERVAL_EPSILON
+            && s1 <= span_top + INTERVAL_EPSILON
+        {
+            return SideBridge::Suppressed;
+        }
+        return SideBridge::Keep(Some((na, nb)));
+    }
+    SideBridge::Keep(None)
+}
+
+/// Returns the highest exposed top surface elevation in `col` at or below `y`.
+fn highest_exposed_top_at_or_below(col: &ColumnStack, y: f32) -> Option<f32> {
+    let intervals = col.intervals();
+    let mut best: Option<f32> = None;
+    for (idx, iv) in intervals.iter().enumerate() {
+        let covered_above = intervals
+            .get(idx + 1)
+            .is_some_and(|next| (next.y_min - iv.y_max) <= INTERVAL_EPSILON);
+        if !covered_above && iv.y_max <= y + INTERVAL_EPSILON {
+            best = Some(iv.y_max);
+        }
+    }
+    best
 }
 
 fn sample_edge_heights(
@@ -942,55 +906,19 @@ fn sample_edge_heights(
     )
 }
 
-fn resolve_wall_edge_offset(
-    world: &TerrainWorld,
-    vx: i32,
-    vz: i32,
-    y: f32,
-    probe_y: f32,
-    kind: WallEdgeKind,
-    config: MeshingConfig,
-) -> [f32; 2] {
-    match kind {
-        WallEdgeKind::TopRim => sample_surface_rim_offset(
-            world,
-            vx,
-            vz,
-            y,
-            config.stitch_threshold,
-            true,
-            config.wall_smoothing,
-        ),
-        WallEdgeKind::CeilingRim => sample_surface_rim_offset(
-            world,
-            vx,
-            vz,
-            y,
-            config.stitch_threshold,
-            false,
-            config.wall_smoothing,
-        ),
-        WallEdgeKind::InteriorWall => {
-            sample_wall_corner_offset(world, vx, vz, probe_y, config.wall_smoothing)
-        }
-    }
-}
-
-/// Emits a vertical side quad with watertight XZ corner bevel relaxation and
+/// Emits a vertical side quad with grid-aligned watertight XZ corners and
 /// smooth per-vertex horizontal normals.
 fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
     world: &TerrainWorld,
     sink: &mut S,
     edge: &SideEdge,
     ys: [f32; 4],
-    edge_kinds: (WallEdgeKind, WallEdgeKind),
     material: MaterialId,
     config: MeshingConfig,
 ) {
     let [xa, za] = edge.p_a;
     let [xb, zb] = edge.p_b;
     let [y0_a, y0_b, y1_b, y1_a] = ys;
-    let (bot_kind, top_kind) = edge_kinds;
 
     let probe_a = ((y1_a - y0_a) * 0.25).min(WALL_PROBE_EPS);
     let probe_b = ((y1_b - y0_b) * 0.25).min(WALL_PROBE_EPS);
@@ -998,19 +926,6 @@ fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
     let probe_y0_b = y0_b + probe_b;
     let probe_y1_b = y1_b - probe_b;
     let probe_y1_a = y1_a - probe_a;
-
-    let o_a0 = resolve_wall_edge_offset(
-        world, edge.v_a.0, edge.v_a.1, y0_a, probe_y0_a, bot_kind, config,
-    );
-    let o_b0 = resolve_wall_edge_offset(
-        world, edge.v_b.0, edge.v_b.1, y0_b, probe_y0_b, bot_kind, config,
-    );
-    let o_b1 = resolve_wall_edge_offset(
-        world, edge.v_b.0, edge.v_b.1, y1_b, probe_y1_b, top_kind, config,
-    );
-    let o_a1 = resolve_wall_edge_offset(
-        world, edge.v_a.0, edge.v_a.1, y1_a, probe_y1_a, top_kind, config,
-    );
 
     let aligned_normal = |vx: i32, vz: i32, y: f32| {
         let n = sample_wall_corner_normal(world, vx, vz, y, edge.normal);
@@ -1034,10 +949,10 @@ fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
 
     sink.push_smooth_quad(
         [
-            [xa + o_a0[0], y0_a, za + o_a0[1]],
-            [xb + o_b0[0], y0_b, zb + o_b0[1]],
-            [xb + o_b1[0], y1_b, zb + o_b1[1]],
-            [xa + o_a1[0], y1_a, za + o_a1[1]],
+            [xa, y0_a, za],
+            [xb, y0_b, zb],
+            [xb, y1_b, zb],
+            [xa, y1_a, za],
         ],
         normals,
         material,
@@ -1131,7 +1046,7 @@ fn sample_smooth_corner_height_with_tolerance(
 ) -> f32 {
     let cluster_thresh = cluster_threshold.max(0.0);
     let anchor_tol = anchor_tolerance.max(cluster_thresh);
-    let mut candidates: Vec<f32> = Vec::with_capacity(8);
+    let mut candidates: Vec<(f32, Option<f32>)> = Vec::with_capacity(8);
 
     for (cx, cz) in [(vx - 1, vz - 1), (vx, vz - 1), (vx - 1, vz), (vx, vz)] {
         if let Some(col) = world.column(cx, cz) {
@@ -1143,12 +1058,12 @@ fn sample_smooth_corner_height_with_tolerance(
         return reference_y;
     }
 
-    candidates.sort_unstable_by(f32::total_cmp);
+    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
     // Find the candidate closest to `reference_y` within `anchor_tol`.
     let mut best_idx: Option<usize> = None;
     let mut best_diff = anchor_tol;
-    for (i, &y) in candidates.iter().enumerate() {
+    for (i, &(y, _)) in candidates.iter().enumerate() {
         let diff = (y - reference_y).abs();
         if diff <= best_diff {
             best_diff = diff;
@@ -1160,38 +1075,59 @@ fn sample_smooth_corner_height_with_tolerance(
         return reference_y;
     };
 
-    // Expand left and right through the connected component where consecutive
-    // sorted elevations differ by at most `cluster_thresh`.
+    // Partition sorted elevations into continuous surface runs. Cut between
+    // adjacent candidates when their gap exceeds `cluster_thresh` OR when the
+    // lower candidate lies beneath an overhanging roof's cave ceiling (which
+    // would otherwise drag the overhang roof below its own underside).
+    let mut cuts = vec![false; candidates.len()];
+    let mut active_ceil = candidates[candidates.len() - 1].1;
+    for i in (1..candidates.len()).rev() {
+        let gap_cut = (candidates[i].0 - candidates[i - 1].0) > cluster_thresh;
+        let ceil_cut = active_ceil.is_some_and(|c| candidates[i - 1].0 < c - INTERVAL_EPSILON);
+        if gap_cut || ceil_cut {
+            cuts[i] = true;
+            active_ceil = candidates[i - 1].1;
+        } else if let Some(c) = candidates[i - 1].1 {
+            active_ceil = Some(active_ceil.map_or(c, |prev| prev.max(c)));
+        }
+    }
+
     let mut lo = anchor;
-    while lo > 0 && (candidates[lo] - candidates[lo - 1]) <= cluster_thresh {
+    while lo > 0 && !cuts[lo] {
         lo -= 1;
     }
     let mut hi = anchor;
-    while hi + 1 < candidates.len() && (candidates[hi + 1] - candidates[hi]) <= cluster_thresh {
+    while hi + 1 < candidates.len() && !cuts[hi + 1] {
         hi += 1;
     }
 
     let slice = &candidates[lo..=hi];
-    let sum: f32 = slice.iter().sum();
+    let sum: f32 = slice.iter().map(|&(y, _)| y).sum();
     sum / slice.len() as f32
 }
 
 /// Appends all exposed top (`is_top == true`) or underside (`is_top == false`)
-/// elevations from `col` into `out`.
-fn collect_exposed_elevations(col: &ColumnStack, is_top: bool, out: &mut Vec<f32>) {
+/// elevations from `col` into `out`, paired with the overhang's cave ceiling
+/// elevation when a top surface belongs to a floating span with air beneath it.
+fn collect_exposed_elevations(col: &ColumnStack, is_top: bool, out: &mut Vec<(f32, Option<f32>)>) {
     let intervals = col.intervals();
+    let mut span_start = 0usize;
     for (idx, iv) in intervals.iter().enumerate() {
+        if idx > 0 && (iv.y_min - intervals[idx - 1].y_max) > INTERVAL_EPSILON {
+            span_start = idx;
+        }
         if is_top {
             let covered_above = intervals
                 .get(idx + 1)
                 .is_some_and(|next| (next.y_min - iv.y_max) <= INTERVAL_EPSILON);
             if !covered_above {
-                out.push(iv.y_max);
+                let ceiling_floor = (span_start > 0).then_some(intervals[span_start].y_min);
+                out.push((iv.y_max, ceiling_floor));
             }
         } else {
             let exposed_below = idx > 0 && (iv.y_min - intervals[idx - 1].y_max) > INTERVAL_EPSILON;
             if exposed_below {
-                out.push(iv.y_min);
+                out.push((iv.y_min, None));
             }
         }
     }
@@ -2394,9 +2330,9 @@ mod tests {
         let mut world = TerrainWorld::default();
         for z in 0..16 {
             for x in 0..16 {
-                world
-                    .column_mut(x, z)
-                    .insert_material(0.0, 12.0, presets::GRANITE);
+                let col = world.column_mut(x, z);
+                col.insert_material(0.0, 5.5, presets::GRANITE);
+                col.insert_material(5.5, 12.0, presets::CLAY);
             }
         }
         // Carve a roughly circular vertical shaft at (8, 8) radius 3.2.
@@ -2428,7 +2364,8 @@ mod tests {
             .collect();
         assert_ne!(smooth_wall_verts.len(), 0);
 
-        // Smoothed shaft walls must have both diagonal normals and fractional XZ bevels.
+        // Smoothed shaft walls must have smooth diagonal normals while keeping
+        // grid-aligned XZ coordinates so adjacent wall strata remain watertight.
         assert!(
             smooth_wall_verts
                 .iter()
@@ -2438,8 +2375,8 @@ mod tests {
         assert!(
             smooth_wall_verts
                 .iter()
-                .any(|v| v.position[0].fract().abs() > 0.1 && v.position[2].fract().abs() > 0.1),
-            "expected beveled XZ coordinates on circular cave wall"
+                .all(|v| v.position[0].fract().abs() < 1e-4 && v.position[2].fract().abs() < 1e-4),
+            "expected grid-aligned XZ coordinates on vertical cave walls"
         );
 
         // With wall_smoothing = 0.0, all vertical wall normals stay axis-aligned.
@@ -2454,6 +2391,39 @@ mod tests {
                 .iter()
                 .all(|v| v.normal[0].abs() < 1e-4 || v.normal[2].abs() < 1e-4),
             "wall_smoothing = 0.0 should keep wall normals axis-aligned"
+        );
+    }
+
+    #[test]
+    fn overhang_roof_never_plunges_below_its_cave_ceiling() {
+        let mut world = TerrainWorld::default();
+        // Column (4, 4): overhang roof [14.5..15.2] over cave floor [0..8.0].
+        {
+            let col = world.column_mut(4, 4);
+            col.insert_material(0.0, 8.0, presets::GRANITE);
+            col.insert_material(14.5, 15.2, presets::TOPSOIL);
+        }
+        // Adjacent collapsed basin columns whose tops lie below the overhang ceiling (14.5)
+        // yet could chain within stitch_threshold = 2.0 via the intermediate step (13.3).
+        world
+            .column_mut(5, 4)
+            .insert_material(0.0, 13.3, presets::TOPSOIL);
+        world
+            .column_mut(4, 5)
+            .insert_material(0.0, 11.8, presets::TOPSOIL);
+        world
+            .column_mut(5, 5)
+            .insert_material(0.0, 11.2, presets::TOPSOIL);
+
+        let roof_y = sample_smooth_corner_height(&world, 5, 5, 15.2, 2.0, true);
+        let ceil_y = sample_smooth_corner_height(&world, 5, 5, 14.5, 2.0, false);
+        assert!(
+            roof_y >= ceil_y,
+            "overhang roof corner ({roof_y}) must never plunge below its cave ceiling ({ceil_y})"
+        );
+        assert!(
+            (roof_y - 15.2).abs() < 1e-4,
+            "overhang roof corner should stay isolated from collapsed floor beneath its ceiling, got {roof_y}"
         );
     }
 
@@ -2577,5 +2547,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn diagonal_bridged_multi_strata_rim_emits_no_side_wall_teeth() {
+        let mut world = TerrainWorld::default();
+        // Build a 4x4 interior patch where (4,4) is at 16.8 (clay + topsoil) and (5,4) is at 13.8
+        // (3.0 m drop > stitch_threshold 2.5), while diagonal neighbors (4,3)/(5,3)/(4,5)/(5,5)
+        // sit at 15.2 so BOTH shared corners (5,4) and (5,5) bridge smoothly into one surface.
+        for z in 2..=7 {
+            for x in 2..=7 {
+                let col = world.column_mut(x, z);
+                let h = if (x, z) == (4, 4) {
+                    16.8
+                } else if (x, z) == (5, 4) {
+                    13.8
+                } else {
+                    15.2
+                };
+                col.insert_material(0.0, 15.0_f32.min(h), presets::CLAY);
+                if h > 15.0 {
+                    col.insert_material(15.0, h, presets::TOPSOIL);
+                }
+            }
+        }
+
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+
+        // No vertical side-wall quad should be emitted on the bridged interior edge x = 5, z in [4, 5].
+        let interior_wall_verts: Vec<&MeshVertex> = mesh
+            .vertices
+            .iter()
+            .filter(|v| {
+                v.normal[1].abs() < 0.1
+                    && (v.position[0] - 5.0).abs() < 0.35
+                    && v.position[2] >= 3.7
+                    && v.position[2] <= 5.3
+            })
+            .collect();
+        assert_eq!(
+            interior_wall_verts.len(),
+            0,
+            "bridged multi-strata rim should emit zero interior side-wall teeth, got {interior_wall_verts:?}"
+        );
     }
 }
