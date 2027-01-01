@@ -1034,6 +1034,13 @@ pub fn sample_smooth_corner_height(
     )
 }
 
+#[derive(Clone, Copy)]
+struct SurfaceCandidate {
+    y: f32,
+    min_bound: Option<f32>,
+    max_bound: Option<f32>,
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn sample_smooth_corner_height_with_tolerance(
     world: &TerrainWorld,
@@ -1046,7 +1053,7 @@ fn sample_smooth_corner_height_with_tolerance(
 ) -> f32 {
     let cluster_thresh = cluster_threshold.max(0.0);
     let anchor_tol = anchor_tolerance.max(cluster_thresh);
-    let mut candidates: Vec<(f32, Option<f32>)> = Vec::with_capacity(8);
+    let mut candidates: Vec<SurfaceCandidate> = Vec::with_capacity(8);
 
     for (cx, cz) in [(vx - 1, vz - 1), (vx, vz - 1), (vx - 1, vz), (vx, vz)] {
         if let Some(col) = world.column(cx, cz) {
@@ -1058,13 +1065,13 @@ fn sample_smooth_corner_height_with_tolerance(
         return reference_y;
     }
 
-    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    candidates.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
 
     // Find the candidate closest to `reference_y` within `anchor_tol`.
     let mut best_idx: Option<usize> = None;
     let mut best_diff = anchor_tol;
-    for (i, &(y, _)) in candidates.iter().enumerate() {
-        let diff = (y - reference_y).abs();
+    for (i, c) in candidates.iter().enumerate() {
+        let diff = (c.y - reference_y).abs();
         if diff <= best_diff {
             best_diff = diff;
             best_idx = Some(i);
@@ -1076,19 +1083,33 @@ fn sample_smooth_corner_height_with_tolerance(
     };
 
     // Partition sorted elevations into continuous surface runs. Cut between
-    // adjacent candidates when their gap exceeds `cluster_thresh` OR when the
-    // lower candidate lies beneath an overhanging roof's cave ceiling (which
-    // would otherwise drag the overhang roof below its own underside).
+    // adjacent candidates when their gap exceeds `cluster_thresh` OR when
+    // merging would drag a surface across its own opposing cave floor/ceiling
+    // or roof bound.
     let mut cuts = vec![false; candidates.len()];
-    let mut active_ceil = candidates[candidates.len() - 1].1;
+    let mut active_min = candidates[candidates.len() - 1].min_bound;
     for i in (1..candidates.len()).rev() {
-        let gap_cut = (candidates[i].0 - candidates[i - 1].0) > cluster_thresh;
-        let ceil_cut = active_ceil.is_some_and(|c| candidates[i - 1].0 < c - INTERVAL_EPSILON);
-        if gap_cut || ceil_cut {
+        let gap_cut = (candidates[i].y - candidates[i - 1].y) > cluster_thresh;
+        let min_cut = active_min.is_some_and(|m| candidates[i - 1].y < m - INTERVAL_EPSILON);
+        if gap_cut || min_cut {
             cuts[i] = true;
-            active_ceil = candidates[i - 1].1;
-        } else if let Some(c) = candidates[i - 1].1 {
-            active_ceil = Some(active_ceil.map_or(c, |prev| prev.max(c)));
+            active_min = candidates[i - 1].min_bound;
+        } else if let Some(m) = candidates[i - 1].min_bound {
+            active_min = Some(active_min.map_or(m, |prev| prev.max(m)));
+        }
+    }
+
+    let mut active_max = candidates[0].max_bound;
+    for i in 1..candidates.len() {
+        if cuts[i] {
+            active_max = candidates[i].max_bound;
+            continue;
+        }
+        if active_max.is_some_and(|m| candidates[i].y > m + INTERVAL_EPSILON) {
+            cuts[i] = true;
+            active_max = candidates[i].max_bound;
+        } else if let Some(m) = candidates[i].max_bound {
+            active_max = Some(active_max.map_or(m, |prev| prev.min(m)));
         }
     }
 
@@ -1102,14 +1123,14 @@ fn sample_smooth_corner_height_with_tolerance(
     }
 
     let slice = &candidates[lo..=hi];
-    let sum: f32 = slice.iter().map(|&(y, _)| y).sum();
+    let sum: f32 = slice.iter().map(|c| c.y).sum();
     sum / slice.len() as f32
 }
 
 /// Appends all exposed top (`is_top == true`) or underside (`is_top == false`)
-/// elevations from `col` into `out`, paired with the overhang's cave ceiling
-/// elevation when a top surface belongs to a floating span with air beneath it.
-fn collect_exposed_elevations(col: &ColumnStack, is_top: bool, out: &mut Vec<(f32, Option<f32>)>) {
+/// elevations from `col` into `out`, paired with physical vertical bounds so
+/// overhang roofs, cave ceilings, and cave floors never invert across each other.
+fn collect_exposed_elevations(col: &ColumnStack, is_top: bool, out: &mut Vec<SurfaceCandidate>) {
     let intervals = col.intervals();
     let mut span_start = 0usize;
     for (idx, iv) in intervals.iter().enumerate() {
@@ -1121,13 +1142,29 @@ fn collect_exposed_elevations(col: &ColumnStack, is_top: bool, out: &mut Vec<(f3
                 .get(idx + 1)
                 .is_some_and(|next| (next.y_min - iv.y_max) <= INTERVAL_EPSILON);
             if !covered_above {
-                let ceiling_floor = (span_start > 0).then_some(intervals[span_start].y_min);
-                out.push((iv.y_max, ceiling_floor));
+                let min_bound = (span_start > 0).then_some(intervals[span_start].y_min);
+                let max_bound = intervals.get(idx + 1).map(|next| next.y_min);
+                out.push(SurfaceCandidate {
+                    y: iv.y_max,
+                    min_bound,
+                    max_bound,
+                });
             }
         } else {
             let exposed_below = idx > 0 && (iv.y_min - intervals[idx - 1].y_max) > INTERVAL_EPSILON;
             if exposed_below {
-                out.push((iv.y_min, None));
+                let mut span_end = idx;
+                while span_end + 1 < intervals.len()
+                    && (intervals[span_end + 1].y_min - intervals[span_end].y_max)
+                        <= INTERVAL_EPSILON
+                {
+                    span_end += 1;
+                }
+                out.push(SurfaceCandidate {
+                    y: iv.y_min,
+                    min_bound: Some(intervals[idx - 1].y_max),
+                    max_bound: Some(intervals[span_end].y_max),
+                });
             }
         }
     }
@@ -2424,6 +2461,35 @@ mod tests {
         assert!(
             (roof_y - 15.2).abs() < 1e-4,
             "overhang roof corner should stay isolated from collapsed floor beneath its ceiling, got {roof_y}"
+        );
+    }
+
+    #[test]
+    fn cave_ceiling_never_plunges_below_its_cave_floor() {
+        let mut world = TerrainWorld::default();
+        // Column (4, 4): shallow cave with floor at 11.7 and ceiling at 12.4.
+        {
+            let col = world.column_mut(4, 4);
+            col.insert_material(0.0, 11.7, presets::LIMESTONE);
+            col.insert_material(12.4, 15.0, presets::CLAY);
+        }
+        // Adjacent column (5, 4): deeper cave whose ceiling drops to 10.6 (below
+        // column (4, 4)'s cave floor 11.7, yet within stitch_threshold = 2.0 of 12.4).
+        {
+            let col = world.column_mut(5, 4);
+            col.insert_material(0.0, 7.0, presets::GRANITE);
+            col.insert_material(10.6, 15.0, presets::CLAY);
+        }
+
+        let floor_y = sample_smooth_corner_height(&world, 5, 5, 11.7, 2.0, true);
+        let ceil_y = sample_smooth_corner_height(&world, 5, 5, 12.4, 2.0, false);
+        assert!(
+            ceil_y >= floor_y,
+            "cave ceiling corner ({ceil_y}) must never plunge below its cave floor ({floor_y})"
+        );
+        assert!(
+            (ceil_y - 12.4).abs() < 1e-4,
+            "cave ceiling should stay isolated from neighbor ceiling below its floor, got {ceil_y}"
         );
     }
 
