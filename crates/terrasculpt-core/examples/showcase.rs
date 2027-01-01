@@ -600,17 +600,18 @@ const fsSrc = `
       albedo *= grain;
       // Dampen earth/rock near and below the groundwater table.
       float wet = 1.0 - smoothstep(uWaterY - 0.4, uWaterY + 1.1, vPos.y);
-      albedo *= mix(1.0, 0.76, wet);
+      albedo *= mix(1.0, 0.84, wet);
       // Cavity & underside ambient occlusion.
-      ao = mix(0.68, 1.0, clamp(0.25 + hemi * 0.75, 0.0, 1.0)) * (0.90 + 0.16 * macro);
+      ao = mix(0.78, 1.0, clamp(0.25 + hemi * 0.75, 0.0, 1.0)) * (0.92 + 0.14 * macro);
     }}
 
-    // Slight warm cave bounce on undersides (-Y) so cave ceilings remain legible.
-    vec3 ambient = mix(vec3(0.18, 0.16, 0.15), vec3(0.32, 0.36, 0.42), hemi);
+    // Warm cave bounce + soft underside fill so cave vaults and cliffs remain legible.
+    vec3 ambient = mix(vec3(0.28, 0.25, 0.22), vec3(0.34, 0.38, 0.44), hemi);
+    float fill = max(dot(n, normalize(vec3(-0.45, -0.55, -0.45))), 0.0) * 0.24;
     float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 4.0) * max(n.y, 0.0) * 0.10 * uDetail;
-    vec3 color = albedo * (ambient * ao + diff * 0.80) + vec3(0.45, 0.58, 0.72) * rim;
+    vec3 color = albedo * (ambient * ao + diff * 0.78 + fill) + vec3(0.45, 0.58, 0.72) * rim;
     // Subtle height fog / contrast.
-    float shade = clamp(0.75 + vPos.y * 0.012, 0.72, 1.12);
+    float shade = clamp(0.78 + vPos.y * 0.011, 0.76, 1.12);
     gl_FragColor = vec4(color * shade, uAlpha);
   }}
 `;
