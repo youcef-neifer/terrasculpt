@@ -573,7 +573,7 @@ const fsSrc = `
   }}
 
   void main() {{
-    if (vPos.x > uClipX || vPos.z > uClipZ) discard;
+    if (vPos.x > uClipX - 0.002 || vPos.z > uClipZ - 0.002) discard;
     vec3 n = normalize(vNorm);
     vec3 viewDir = normalize(uEye - vPos);
     vec3 sun = normalize(vec3(0.55, 0.82, 0.42));
