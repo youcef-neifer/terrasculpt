@@ -374,32 +374,70 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23141922'/><path d='M4 24L13 10l6 8 4-5 5 11z' fill='%2356b6c2'/></svg>" />
 <title>TerraSculpt — Interactive 3D Showcase</title>
 <style>
   :root {{
     --bg: #0f131a;
-    --panel: rgba(20, 25, 34, 0.88);
-    --border: rgba(255, 255, 255, 0.12);
+    --panel: rgba(20, 25, 34, 0.90);
+    --border: rgba(255, 255, 255, 0.14);
     --text: #e8edf5;
     --muted: #9aa6b8;
     --accent: #56b6c2;
   }}
-  * {{ box-sizing: border-box; }}
+  * {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
   html, body {{
-    margin: 0; height: 100%; overflow: hidden;
+    margin: 0; width: 100%; height: 100%; height: 100dvh; overflow: hidden;
+    overscroll-behavior: none;
     background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }}
-  canvas {{ display: block; width: 100%; height: 100%; cursor: grab; }}
+  canvas {{
+    display: block; width: 100%; height: 100%;
+    cursor: grab; touch-action: none; user-select: none;
+  }}
   canvas:active {{ cursor: grabbing; }}
+  .hud-toggle {{
+    position: fixed;
+    top: max(12px, env(safe-area-inset-top));
+    left: max(12px, env(safe-area-inset-left));
+    z-index: 30;
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 8px 13px; font-size: 12px; font-weight: 600;
+    cursor: pointer; backdrop-filter: blur(10px);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  }}
+  .hud-toggle:hover {{ border-color: var(--accent); }}
   .hud {{
-    position: fixed; top: 14px; left: 14px; width: 290px;
+    position: fixed;
+    top: max(14px, env(safe-area-inset-top));
+    left: max(14px, env(safe-area-inset-left));
+    z-index: 20;
+    width: 290px;
+    max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    overflow-y: auto; -webkit-overflow-scrolling: touch;
     background: var(--panel); border: 1px solid var(--border);
     border-radius: 12px; padding: 14px 16px; backdrop-filter: blur(10px);
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    transition: transform 0.2s ease, opacity 0.2s ease;
   }}
+  .hud.collapsed {{
+    transform: translateX(-115%);
+    opacity: 0;
+    pointer-events: none;
+  }}
+  .hud-header {{
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+  }}
+  .hud-close {{
+    background: transparent; border: 1px solid var(--border);
+    color: var(--muted); border-radius: 6px; padding: 3px 8px;
+    font-size: 12px; cursor: pointer; flex-shrink: 0;
+  }}
+  .hud-close:hover {{ color: var(--text); border-color: var(--accent); }}
   h1 {{ margin: 0 0 4px; font-size: 16px; letter-spacing: 0.02em; }}
   .sub {{ font-size: 12px; color: var(--muted); margin-bottom: 12px; }}
   .stats {{
@@ -416,19 +454,19 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
   button {{
     background: rgba(255,255,255,0.07); color: var(--text);
     border: 1px solid var(--border); border-radius: 7px;
-    padding: 6px 8px; font-size: 12px; cursor: pointer;
+    padding: 7px 8px; font-size: 12px; cursor: pointer;
     transition: background 0.15s, border-color 0.15s;
   }}
   button:hover {{ background: rgba(86,182,194,0.22); border-color: var(--accent); }}
-  .slider-row {{ display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 5px 0; }}
+  .slider-row {{ display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 6px 0; }}
   .slider-row label {{ width: 52px; color: var(--muted); }}
-  .slider-row input {{ flex: 1; accent-color: var(--accent); }}
+  .slider-row input {{ flex: 1; accent-color: var(--accent); min-height: 28px; }}
   .slider-row span {{ width: 32px; text-align: right; font-variant-numeric: tabular-nums; }}
   .toggle-row {{
     display: flex; align-items: center; gap: 8px; font-size: 12px;
     color: var(--text); margin: 8px 0 4px; cursor: pointer; user-select: none;
   }}
-  .toggle-row input {{ accent-color: var(--accent); margin: 0; }}
+  .toggle-row input {{ accent-color: var(--accent); margin: 0; width: 16px; height: 16px; }}
   .legend {{
     display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px;
     margin-top: 8px; font-size: 12px; text-transform: capitalize;
@@ -439,17 +477,49 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
     border: 1px solid rgba(255,255,255,0.25); display: inline-block;
   }}
   .hint {{
-    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    position: fixed;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    left: 50%; transform: translateX(-50%);
+    max-width: calc(100vw - 24px);
+    text-align: center;
     background: var(--panel); border: 1px solid var(--border);
     padding: 6px 12px; border-radius: 999px; font-size: 12px; color: var(--muted);
+    pointer-events: none;
+  }}
+  .mobile-presets {{
+    display: none;
+    position: fixed;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    left: 10px; right: 10px;
+    z-index: 15;
+    gap: 6px; overflow-x: auto; padding: 6px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; backdrop-filter: blur(10px);
+    -webkit-overflow-scrolling: touch;
+  }}
+  .mobile-presets button {{ flex: 0 0 auto; padding: 8px 12px; font-size: 12px; }}
+  @media (max-width: 768px) {{
+    .hud {{
+      width: min(320px, calc(100vw - 24px));
+      max-height: calc(100dvh - 80px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    }}
+    button {{ min-height: 36px; }}
+    .hint {{ display: none; }}
+    .mobile-presets {{ display: flex; }}
   }}
 </style>
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div class="hud">
-  <h1>TerraSculpt Showcase</h1>
-  <div class="sub">Real 2.5D Layered Interval Mesh (64&times;64 columns @ 0.5 m)</div>
+<button id="hudToggle" class="hud-toggle" aria-expanded="true" aria-controls="hudPanel">&#9776; Controls</button>
+<div id="hudPanel" class="hud">
+  <div class="hud-header">
+    <div>
+      <h1>TerraSculpt Showcase</h1>
+      <div class="sub">Real 2.5D Layered Interval Mesh (64&times;64 columns @ 0.5 m)</div>
+    </div>
+    <button id="hudClose" class="hud-close" title="Hide panel" aria-label="Hide controls">&times;</button>
+  </div>
   <div class="stats">
     <div><b>{verts}</b>Vertices</div>
     <div><b>{tris}</b>Triangles</div>
@@ -493,7 +563,14 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
   <div class="section-title">Materials</div>
   <div class="legend">{legend_html}</div>
 </div>
-<div class="hint">Drag to orbit &bull; Scroll to zoom &bull; Use X/Z Slice sliders to inspect the underground cave &amp; tunnel</div>
+<div class="mobile-presets" aria-label="Quick camera views">
+  <button onclick="setView('overview')">Overview</button>
+  <button onclick="setView('cave')">Cave Slice</button>
+  <button onclick="setView('quarry')">Quarry</button>
+  <button onclick="setView('sand')">Mountain</button>
+  <button onclick="setView('talus')">Talus</button>
+</div>
+<div class="hint">Drag to orbit &bull; Scroll or pinch to zoom &bull; Use X/Z Slice sliders to inspect the underground cave &amp; tunnel</div>
 
 <script>
 const VDATA = new Float32Array([{vdata}]);
@@ -710,15 +787,54 @@ window.setView = function(name) {{
   draw();
 }};
 
-let dragging = false, lastX = 0, lastY = 0;
-canvas.addEventListener('pointerdown', e => {{ dragging = true; lastX = e.clientX; lastY = e.clientY; }});
-window.addEventListener('pointerup', () => {{ dragging = false; }});
-window.addEventListener('pointermove', e => {{
-  if (!dragging) return;
-  yaw -= (e.clientX - lastX) * 0.008;
-  pitch = Math.max(-1.2, Math.min(1.45, pitch + (e.clientY - lastY) * 0.008));
-  lastX = e.clientX; lastY = e.clientY;
-  draw();
+const hudPanel = document.getElementById('hudPanel');
+const hudToggle = document.getElementById('hudToggle');
+const hudClose = document.getElementById('hudClose');
+function setHudOpen(open) {{
+  hudPanel.classList.toggle('collapsed', !open);
+  hudToggle.style.display = open ? 'none' : 'inline-flex';
+  hudToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+}}
+hudToggle.addEventListener('click', () => setHudOpen(true));
+hudClose.addEventListener('click', () => setHudOpen(false));
+setHudOpen(window.innerWidth > 768);
+
+const activePointers = new Map();
+let prevPinchDist = null;
+function pointerDistance() {{
+  const pts = Array.from(activePointers.values());
+  if (pts.length < 2) return null;
+  return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+}}
+canvas.addEventListener('pointerdown', e => {{
+  canvas.setPointerCapture(e.pointerId);
+  activePointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+  prevPinchDist = pointerDistance();
+}});
+function endPointer(e) {{
+  activePointers.delete(e.pointerId);
+  prevPinchDist = pointerDistance();
+}}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('pointermove', e => {{
+  const prev = activePointers.get(e.pointerId);
+  if (!prev) return;
+  const dx = e.clientX - prev.x;
+  const dy = e.clientY - prev.y;
+  activePointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+  if (activePointers.size === 1) {{
+    yaw -= dx * 0.008;
+    pitch = Math.max(-1.2, Math.min(1.45, pitch + dy * 0.008));
+    draw();
+  }} else if (activePointers.size >= 2) {{
+    const nextDist = pointerDistance();
+    if (prevPinchDist && nextDist && nextDist > 1) {{
+      dist = Math.max(10, Math.min(110, dist * (prevPinchDist / nextDist)));
+      draw();
+    }}
+    prevPinchDist = nextDist;
+  }}
 }});
 canvas.addEventListener('wheel', e => {{
   e.preventDefault();
@@ -766,7 +882,7 @@ function mul4(a, b) {{
 }}
 
 function resize() {{
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
   canvas.width = Math.floor(canvas.clientWidth * dpr);
   canvas.height = Math.floor(canvas.clientHeight * dpr);
   gl.viewport(0, 0, canvas.width, canvas.height);
