@@ -830,10 +830,14 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         }
     }
 
-    let (mut y1_a, mut y1_b, top_kind) = if let Some(hs) = top_hs
-        && at_top
-    {
-        (hs[edge.corner_a], hs[edge.corner_b], WallEdgeKind::TopRim)
+    let (span_top_a, span_top_b) = if let Some(hs) = top_hs {
+        (hs[edge.corner_a], hs[edge.corner_b])
+    } else {
+        sample_edge_heights(world, edge, span_top, config.stitch_threshold, true)
+    };
+
+    let (mut y1_a, mut y1_b, mut top_kind) = if at_top {
+        (span_top_a, span_top_b, WallEdgeKind::TopRim)
     } else if let Some(ncol) = neighbor
         && closest_exposed_elevation(ncol, s1, INTERVAL_EPSILON * 10.0, false).is_some()
     {
@@ -843,7 +847,7 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         (s1, s1, WallEdgeKind::InteriorWall)
     };
 
-    let (y0_a, y0_b, bot_kind) = if let Some(hs) = bot_hs
+    let (mut y0_a, mut y0_b, mut bot_kind) = if let Some(hs) = bot_hs
         && at_bot
     {
         (
@@ -859,6 +863,31 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
     } else {
         (s0, s0, WallEdgeKind::InteriorWall)
     };
+
+    // Never allow lower-stratum side walls to protrude above the column's
+    // smoothed top surface (or below its smoothed cave ceiling).
+    if y1_a > span_top_a || y1_b > span_top_b {
+        y1_a = y1_a.min(span_top_a);
+        y1_b = y1_b.min(span_top_b);
+        top_kind = WallEdgeKind::TopRim;
+    }
+    y0_a = y0_a.min(span_top_a);
+    y0_b = y0_b.min(span_top_b);
+
+    if span_has_air_below {
+        let (span_bot_a, span_bot_b) = if let Some(hs) = bot_hs {
+            (hs[edge.corner_a], hs[edge.corner_b])
+        } else {
+            sample_edge_heights(world, edge, span_bot, config.stitch_threshold, false)
+        };
+        if y0_a < span_bot_a || y0_b < span_bot_b {
+            y0_a = y0_a.max(span_bot_a);
+            y0_b = y0_b.max(span_bot_b);
+            bot_kind = WallEdgeKind::CeilingRim;
+        }
+        y1_a = y1_a.max(span_bot_a);
+        y1_b = y1_b.max(span_bot_b);
+    }
 
     y1_a = y1_a.max(y0_a);
     y1_b = y1_b.max(y0_b);
@@ -983,12 +1012,21 @@ fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
         world, edge.v_a.0, edge.v_a.1, y1_a, probe_y1_a, top_kind, config,
     );
 
+    let aligned_normal = |vx: i32, vz: i32, y: f32| {
+        let n = sample_wall_corner_normal(world, vx, vz, y, edge.normal);
+        if n[0] * edge.normal[0] + n[2] * edge.normal[2] > 0.1 {
+            n
+        } else {
+            edge.normal
+        }
+    };
+
     let normals = if config.wall_smoothing > 0.0 {
         [
-            sample_wall_corner_normal(world, edge.v_a.0, edge.v_a.1, probe_y0_a, edge.normal),
-            sample_wall_corner_normal(world, edge.v_b.0, edge.v_b.1, probe_y0_b, edge.normal),
-            sample_wall_corner_normal(world, edge.v_b.0, edge.v_b.1, probe_y1_b, edge.normal),
-            sample_wall_corner_normal(world, edge.v_a.0, edge.v_a.1, probe_y1_a, edge.normal),
+            aligned_normal(edge.v_a.0, edge.v_a.1, probe_y0_a),
+            aligned_normal(edge.v_b.0, edge.v_b.1, probe_y0_b),
+            aligned_normal(edge.v_b.0, edge.v_b.1, probe_y1_b),
+            aligned_normal(edge.v_a.0, edge.v_a.1, probe_y1_a),
         ]
     } else {
         [edge.normal; 4]
@@ -2491,6 +2529,51 @@ mod tests {
                         && (cp[1] - p[1]).abs() < 1e-4
                         && (cp[2] - p[2]).abs() < 1e-4),
                     "cave wall ceiling vertex {p:?} detached from ceiling mesh"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lower_stratum_wall_never_protrudes_above_smoothed_top_surface() {
+        let mut world = TerrainWorld::default();
+        // Steep multi-strata cliff rim: column (4, 4) has clay [0..9.5] + thin topsoil [9.5..10.0],
+        // adjacent column (3, 4) slopes down to 8.0 (within stitch_threshold = 2.5 so corner (4, 4)
+        // smooths down to ~9.0, below the clay/topsoil boundary at 9.5), while (4, 5) drops to 2.0
+        // creating an exposed sheer cliff face on +Z.
+        for z in 0..8 {
+            for x in 0..8 {
+                let col = world.column_mut(x, z);
+                if z >= 5 {
+                    col.insert_material(0.0, 2.0, presets::GRANITE);
+                } else if x <= 3 {
+                    col.insert_material(0.0, 8.0, presets::CLAY);
+                } else {
+                    col.insert_material(0.0, 9.5, presets::CLAY);
+                    col.insert_material(9.5, 10.0, presets::TOPSOIL);
+                }
+            }
+        }
+
+        let cfg = MeshingConfig::smooth();
+        let mesh = extract_chunk_mesh_buffer_with_config(&world, ChunkCoord::new(0, 0), cfg);
+        let expected_rim_y =
+            sample_smooth_corner_height(&world, 4, 5, 10.0, cfg.stitch_threshold, true);
+        assert!(
+            expected_rim_y < 9.5,
+            "test setup expects smoothed rim ({expected_rim_y}) below clay/topsoil seam 9.5"
+        );
+
+        // No vertical wall vertex near corner (4, 5) may protrude above expected_rim_y.
+        for v in &mesh.vertices {
+            if v.normal[1].abs() < 0.1
+                && (v.position[0] - 4.0).abs() < 0.4
+                && (v.position[2] - 5.0).abs() < 0.4
+            {
+                assert!(
+                    v.position[1] <= expected_rim_y + 1e-3,
+                    "lower-stratum wall vertex {:?} poked above smoothed rim {expected_rim_y}",
+                    v.position
                 );
             }
         }
