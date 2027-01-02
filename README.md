@@ -76,9 +76,14 @@ cargo run --release -p terrasculpt-wasm --example build_playground
 
 # Render headless CPU PNG screenshots and a 3x3 diagnostic contact sheet
 cargo run --release -p terrasculpt-core --example render_png -- --out-dir target/showcase/screenshots --contact-sheet --width 1440 --height 810
+
+# Start the zero-dependency MCP stdio server for interactive sculpting & multi-angle PNG inspection
+cargo run --release -p terrasculpt-mcp
 ```
 
 Open `target/showcase/terrasculpt_playground.html` in any desktop or mobile browser to interactively **Dig**, **Elevate**, **Carve Caves**, **Droplet Erode**, and **Pour Water** in real time via WebAssembly, or open `target/showcase/terrasculpt_viewer.html` for the static exported showcase.
+
+For automated visual inspection and tooling, `terrasculpt-mcp` exposes a JSON-RPC 2.0 stdio MCP server with `load_scene`, `get_scene_info`, `sculpt`, `render_view`, `render_turnaround` (6-angle contact sheet), and `render_diagnostic` (`shaded` | `wireframe` | `normals` strip), returning base64 `image/png` blocks directly.
 
 ## Roadmap & Project Status
 

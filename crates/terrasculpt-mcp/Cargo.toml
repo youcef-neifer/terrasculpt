@@ -1,0 +1,13 @@
+[package]
+name = "terrasculpt-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency MCP stdio server for interactive headless 3D terrain inspection and multi-angle PNG screenshots."
+
+[dependencies]
+terrasculpt-core = { path = "../terrasculpt-core" }
+
+[lints]
+workspace = true

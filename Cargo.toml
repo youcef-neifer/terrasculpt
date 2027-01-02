@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/terrasculpt-core",
     "crates/terrasculpt-ffi",
+    "crates/terrasculpt-mcp",
     "crates/terrasculpt-wasm",
 ]
 
