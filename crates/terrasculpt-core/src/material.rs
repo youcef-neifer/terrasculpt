@@ -71,6 +71,17 @@ pub struct MaterialProperties {
     /// rapidly surface water infiltrates and groundwater seeps laterally through
     /// this stratum (`0.0` = impermeable bedrock, `1.0` = loose gravel/sand).
     pub permeability: f32,
+    /// Overall susceptibility to hydraulic and thermal erosion in `[0.0, 1.0]`
+    /// (`0.0` = immune bedrock, `1.0` = loose unconsolidated sand/silt).
+    pub erodibility: f32,
+    /// Hydraulic sediment pickup (dissolution) rate in `[0.0, 1.0]`.
+    pub dissolution_rate: f32,
+    /// Suspended sediment settling (deposition) rate in `[0.0, 1.0]`.
+    pub deposition_rate: f32,
+    /// Target deposited sediment material when this stratum is eroded and
+    /// redeposited downstream (e.g., weathered rock depositing as sand/gravel).
+    /// `None` deposits back as this material itself.
+    pub sediment_material: Option<MaterialId>,
 }
 
 impl MaterialProperties {
@@ -96,6 +107,10 @@ impl MaterialProperties {
             porosity: 0.0,
             wet_cohesion_delta: 0.0,
             permeability: 0.2,
+            erodibility: 0.3,
+            dissolution_rate: 0.3,
+            deposition_rate: 0.5,
+            sediment_material: None,
         }
     }
 
@@ -124,6 +139,54 @@ impl MaterialProperties {
             0.0
         };
         self
+    }
+
+    /// Configures hydraulic/thermal erosion parameters and optional weathered
+    /// `sediment_material` deposited downstream.
+    #[must_use]
+    pub fn with_erosion_profile(
+        mut self,
+        erodibility: f32,
+        dissolution_rate: f32,
+        deposition_rate: f32,
+        sediment_material: Option<MaterialId>,
+    ) -> Self {
+        self.erodibility = if erodibility.is_finite() {
+            erodibility.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.dissolution_rate = if dissolution_rate.is_finite() {
+            dissolution_rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.deposition_rate = if deposition_rate.is_finite() {
+            deposition_rate.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.sediment_material = sediment_material;
+        self
+    }
+
+    /// Computes effective erodibility in `[0.0, 1.0]` at normalized `moisture`.
+    ///
+    /// Wet, porous strata erode more readily as pore water weakens inter-grain
+    /// binding, while immune materials (`erodibility == 0.0` or indestructible
+    /// bedrock) always return `0.0`.
+    #[must_use]
+    pub fn effective_erodibility(&self, moisture: f32) -> f32 {
+        if self.is_indestructible() || self.erodibility <= 0.0 {
+            return 0.0;
+        }
+        let m = if moisture.is_finite() {
+            moisture.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let wet_boost = 1.0 + 0.5 * m * (0.3 + self.porosity);
+        (self.erodibility * wet_boost).clamp(0.0, 1.0)
     }
 
     /// Returns `true` if this material cannot be excavated (`hardness` is infinite).
@@ -205,37 +268,43 @@ impl MaterialRegistry {
         let id = reg.register(
             MaterialProperties::new("topsoil", 0.25, 0.20, 40.0, 1300.0)
                 .with_moisture_profile(0.45, 0.10)
-                .with_permeability(0.45),
+                .with_permeability(0.45)
+                .with_erosion_profile(0.70, 0.65, 0.55, Some(presets::TOPSOIL)),
         );
         debug_assert_eq!(id, presets::TOPSOIL);
         let id = reg.register(
             MaterialProperties::new("sand", 0.15, 0.05, 34.0, 1600.0)
                 .with_moisture_profile(0.40, 0.25)
-                .with_permeability(0.85),
+                .with_permeability(0.85)
+                .with_erosion_profile(0.90, 0.85, 0.65, Some(presets::SAND)),
         );
         debug_assert_eq!(id, presets::SAND);
         let id = reg.register(
             MaterialProperties::new("clay", 0.45, 0.55, 62.0, 1850.0)
                 .with_moisture_profile(0.35, -0.25)
-                .with_permeability(0.08),
+                .with_permeability(0.08)
+                .with_erosion_profile(0.35, 0.30, 0.45, Some(presets::CLAY)),
         );
         debug_assert_eq!(id, presets::CLAY);
         let id = reg.register(
             MaterialProperties::new("limestone", 0.75, 0.85, 85.0, 2400.0)
                 .with_moisture_profile(0.12, -0.05)
-                .with_permeability(0.15),
+                .with_permeability(0.15)
+                .with_erosion_profile(0.15, 0.12, 0.50, Some(presets::SAND)),
         );
         debug_assert_eq!(id, presets::LIMESTONE);
         let id = reg.register(
             MaterialProperties::new("granite", 0.95, 0.95, 89.0, 2650.0)
                 .with_moisture_profile(0.02, 0.0)
-                .with_permeability(0.02),
+                .with_permeability(0.02)
+                .with_erosion_profile(0.05, 0.04, 0.60, Some(presets::SAND)),
         );
         debug_assert_eq!(id, presets::GRANITE);
         let id = reg.register(
             MaterialProperties::new("bedrock", f32::INFINITY, 1.0, 90.0, 3000.0)
                 .with_moisture_profile(0.0, 0.0)
-                .with_permeability(0.0),
+                .with_permeability(0.0)
+                .with_erosion_profile(0.0, 0.0, 0.50, None),
         );
         debug_assert_eq!(id, presets::BEDROCK);
         reg
@@ -257,6 +326,15 @@ impl MaterialRegistry {
     #[must_use]
     pub fn get(&self, id: MaterialId) -> Option<&MaterialProperties> {
         self.materials.get(usize::from(id.raw()))
+    }
+
+    /// Resolves the target alluvial/weathered sediment [`MaterialId`] deposited
+    /// when `id` is eroded and transported downstream.
+    #[must_use]
+    pub fn sediment_for(&self, id: MaterialId) -> MaterialId {
+        self.get(id)
+            .and_then(|props| props.sediment_material)
+            .unwrap_or(id)
     }
 
     /// Returns the number of registered materials.
@@ -347,5 +425,53 @@ mod tests {
         assert!(clay.effective_repose_deg(1.0) < clay.effective_repose_deg(0.0));
         assert!((bedrock.effective_cohesion(1.0) - 1.0).abs() < 1e-5);
         assert!(bedrock.effective_max_slope_tan(1.0).is_infinite());
+    }
+
+    #[test]
+    fn earth_presets_erodibility_ordering_and_sediment_mapping() {
+        let reg = MaterialRegistry::with_earth_presets();
+        let sand = reg.get(presets::SAND).unwrap();
+        let topsoil = reg.get(presets::TOPSOIL).unwrap();
+        let clay = reg.get(presets::CLAY).unwrap();
+        let limestone = reg.get(presets::LIMESTONE).unwrap();
+        let granite = reg.get(presets::GRANITE).unwrap();
+        let bedrock = reg.get(presets::BEDROCK).unwrap();
+
+        assert!(sand.erodibility > topsoil.erodibility);
+        assert!(topsoil.erodibility > clay.erodibility);
+        assert!(clay.erodibility > limestone.erodibility);
+        assert!(limestone.erodibility > granite.erodibility);
+        assert!(granite.erodibility > bedrock.erodibility);
+        assert!((bedrock.erodibility - 0.0).abs() < f32::EPSILON);
+
+        assert_eq!(reg.sediment_for(presets::LIMESTONE), presets::SAND);
+        assert_eq!(reg.sediment_for(presets::GRANITE), presets::SAND);
+        assert_eq!(reg.sediment_for(presets::TOPSOIL), presets::TOPSOIL);
+        assert_eq!(reg.sediment_for(presets::BEDROCK), presets::BEDROCK);
+    }
+
+    #[test]
+    fn wet_soil_erodes_faster_while_bedrock_remains_non_erodible() {
+        let reg = MaterialRegistry::with_earth_presets();
+        let topsoil = reg.get(presets::TOPSOIL).unwrap();
+        let bedrock = reg.get(presets::BEDROCK).unwrap();
+
+        assert!(topsoil.effective_erodibility(1.0) > topsoil.effective_erodibility(0.0));
+        assert!(topsoil.effective_erodibility(1.0) <= 1.0);
+        assert!((bedrock.effective_erodibility(1.0) - 0.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn erosion_profile_builder_clamps_invalid_inputs() {
+        let props = MaterialProperties::new("silt", 0.2, 0.1, 30.0, 1400.0).with_erosion_profile(
+            f32::NAN,
+            2.5,
+            -0.5,
+            Some(presets::SAND),
+        );
+        assert!((props.erodibility - 0.0).abs() < f32::EPSILON);
+        assert!((props.dissolution_rate - 1.0).abs() < f32::EPSILON);
+        assert!((props.deposition_rate - 0.0).abs() < f32::EPSILON);
+        assert_eq!(props.sediment_material, Some(presets::SAND));
     }
 }
