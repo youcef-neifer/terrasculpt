@@ -85,8 +85,10 @@ pub struct TsMeshingConfig {
     pub mode: u8,
     /// Power-of-two level-of-detail index in `0..=4`.
     pub lod: u8,
+    /// Number of watertight Taubin surface fairing iterations (`0` disables).
+    pub surface_smoothing: u8,
     /// Explicit padding for stable C ABI alignment.
-    pub reserved: u16,
+    pub reserved: u8,
     /// Maximum vertical jump (world units) stitched smoothly rather than forming a cliff.
     pub stitch_threshold: f32,
     /// Downward perimeter skirt depth (world units) for mixed-LOD seams (`0.0` disables).
@@ -114,6 +116,7 @@ impl From<TsMeshingConfig> for MeshingConfig {
         .with_lod(cfg.lod)
         .with_border_skirt(cfg.border_skirt_depth)
         .with_wall_smoothing(cfg.wall_smoothing)
+        .with_surface_smoothing(cfg.surface_smoothing)
     }
 }
 
@@ -125,6 +128,7 @@ impl From<MeshingConfig> for TsMeshingConfig {
                 MeshExtractionMode::Smooth => TS_MESH_MODE_SMOOTH,
             },
             lod: cfg.lod,
+            surface_smoothing: cfg.surface_smoothing,
             reserved: 0,
             stitch_threshold: cfg.stitch_threshold,
             border_skirt_depth: cfg.border_skirt_depth,
