@@ -213,11 +213,21 @@ pub fn relax_slumping(world: &mut TerrainWorld, chunks: &[ChunkCoord], config: S
     relax_slumping_with_moisture(world, chunks, config, &UniformMoisture::DRY)
 }
 
+#[derive(Clone, Copy)]
+struct SlumpDeposit {
+    probe_y: f32,
+    material: MaterialId,
+    amount: f32,
+}
+
 /// Performs localized angle-of-repose thermal relaxation over columns in
 /// `chunks` using `moisture` to modulate each material's effective repose angle.
 ///
+/// Relaxes both surface terrain and exposed underground cave-floor rubble spans
+/// while respecting overhead ceiling headroom and strictly conserving volume.
+///
 /// Returns the total volume redistributed across all iterations.
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn relax_slumping_with_moisture<M: MoistureField + ?Sized>(
     world: &mut TerrainWorld,
     chunks: &[ChunkCoord],
@@ -242,69 +252,87 @@ pub fn relax_slumping_with_moisture<M: MoistureField + ?Sized>(
     for _ in 0..config.iterations {
         // Compute all outgoing transfers from a read-only pass so relaxation is
         // symmetric and order-independent.
-        let mut outgoing: Vec<(i32, i32, f32, MaterialId)> = Vec::new();
-        let mut incoming: HashMap<(i32, i32), Vec<(MaterialId, f32)>> = HashMap::new();
+        let mut outgoing: Vec<(i32, i32, f32, f32)> = Vec::new();
+        let mut incoming: HashMap<(i32, i32), Vec<SlumpDeposit>> = HashMap::new();
 
         for &(cx, cz) in &active_columns {
-            let Some(top_iv) = world
-                .column(cx, cz)
-                .and_then(|c| c.intervals().last().copied())
-            else {
+            let Some(col) = world.column(cx, cz) else {
                 continue;
             };
-            let Some(props) = world.materials().get(top_iv.material) else {
-                continue;
-            };
-            let m = moisture.sample(
-                (cx as f32 + 0.5) * cell,
-                top_iv.y_max,
-                (cz as f32 + 0.5) * cell,
-            );
-            let slope_tan = props.effective_max_slope_tan(m);
-            if !slope_tan.is_finite() {
-                continue;
-            }
-
-            let max_diff = slope_tan * cell;
-            let mut lower_neighbors: [(i32, i32, f32); 4] = [(0, 0, 0.0); 4];
-            let mut count = 0usize;
-            let mut sum_excess = 0.0_f32;
-            let mut max_excess = 0.0_f32;
-
-            for (nx, nz) in [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)] {
-                // Only slump into allocated columns so we do not spontaneously
-                // expand the sparse world infinitely into unallocated chunks.
-                let Some(ncol) = world.column(nx, nz) else {
+            let ivs = col.intervals();
+            for (idx, &top_iv) in ivs.iter().enumerate() {
+                let is_ground_top = idx + 1 == ivs.len();
+                let is_exposed_top =
+                    is_ground_top || (ivs[idx + 1].y_min - top_iv.y_max) > INTERVAL_EPSILON;
+                if !is_exposed_top {
+                    continue;
+                }
+                let Some(props) = world.materials().get(top_iv.material) else {
                     continue;
                 };
-                let nh = ncol.top_height().unwrap_or(0.0);
-                let diff = top_iv.y_max - nh;
-                if diff > max_diff {
-                    let excess = diff - max_diff;
-                    lower_neighbors[count] = (nx, nz, excess);
-                    count += 1;
-                    sum_excess += excess;
-                    max_excess = max_excess.max(excess);
+                let m = moisture.sample(
+                    (cx as f32 + 0.5) * cell,
+                    top_iv.y_max,
+                    (cz as f32 + 0.5) * cell,
+                );
+                let slope_tan = props.effective_max_slope_tan(m);
+                if !slope_tan.is_finite() {
+                    continue;
                 }
-            }
 
-            if count == 0 || sum_excess <= INTERVAL_EPSILON {
-                continue;
-            }
+                let max_diff = slope_tan * cell;
+                let mut lower_neighbors: [(i32, i32, f32, f32, f32); 4] =
+                    [(0, 0, 0.0, 0.0, 0.0); 4];
+                let mut count = 0usize;
+                let mut sum_excess = 0.0_f32;
+                let mut max_excess = 0.0_f32;
+                let probe_y = if is_ground_top {
+                    f32::INFINITY
+                } else {
+                    top_iv.y_max
+                };
 
-            let desired_remove = (max_excess * rate).min(top_iv.thickness());
-            if desired_remove < min_transfer {
-                continue;
-            }
+                for (nx, nz) in [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)] {
+                    // Only slump into allocated columns so we do not spontaneously
+                    // expand the sparse world infinitely into unallocated chunks.
+                    if world.column(nx, nz).is_none() {
+                        continue;
+                    }
+                    let (nh, headroom) = floor_and_headroom_below(world, nx, nz, probe_y);
+                    let cap = headroom * 0.25;
+                    let diff = top_iv.y_max - nh;
+                    if diff > max_diff && cap > INTERVAL_EPSILON {
+                        let excess = diff - max_diff;
+                        lower_neighbors[count] = (nx, nz, excess, cap, probe_y);
+                        count += 1;
+                        sum_excess += excess;
+                        max_excess = max_excess.max(excess);
+                    }
+                }
 
-            outgoing.push((cx, cz, desired_remove, top_iv.material));
-            for &(nx, nz, excess) in &lower_neighbors[..count] {
-                let share = desired_remove * (excess / sum_excess);
-                if share > INTERVAL_EPSILON {
-                    incoming
-                        .entry((nx, nz))
-                        .or_default()
-                        .push((top_iv.material, share));
+                if count == 0 || sum_excess <= INTERVAL_EPSILON {
+                    continue;
+                }
+
+                let desired_remove = (max_excess * rate).min(top_iv.thickness());
+                if desired_remove < min_transfer {
+                    continue;
+                }
+
+                let mut actual_remove = 0.0_f32;
+                for &(nx, nz, excess, cap, n_probe_y) in &lower_neighbors[..count] {
+                    let share = (desired_remove * (excess / sum_excess)).min(cap);
+                    if share > INTERVAL_EPSILON {
+                        incoming.entry((nx, nz)).or_default().push(SlumpDeposit {
+                            probe_y: n_probe_y,
+                            material: top_iv.material,
+                            amount: share,
+                        });
+                        actual_remove += share;
+                    }
+                }
+                if actual_remove > INTERVAL_EPSILON {
+                    outgoing.push((cx, cz, top_iv.y_max, actual_remove));
                 }
             }
         }
@@ -313,20 +341,25 @@ pub fn relax_slumping_with_moisture<M: MoistureField + ?Sized>(
             break;
         }
 
-        for (cx, cz, amount, _mat) in outgoing {
-            if let Some(top) = world
-                .column(cx, cz)
-                .and_then(crate::column::ColumnStack::top_height)
-            {
-                let _ = world.column_mut(cx, cz).carve_range(top - amount, top);
-                total_moved_volume += amount * cell_area;
-            }
+        for (cx, cz, y_top, amount) in outgoing {
+            let _ = world.column_mut(cx, cz).carve_range(y_top - amount, y_top);
+            total_moved_volume += amount * cell_area;
         }
 
         for ((nx, nz), deposits) in incoming {
-            let col = world.column_mut(nx, nz);
-            for (mat, amount) in deposits {
-                col.raise_top(amount, mat);
+            for deposit in deposits {
+                if deposit.probe_y.is_infinite() {
+                    world
+                        .column_mut(nx, nz)
+                        .raise_top(deposit.amount, deposit.material);
+                } else {
+                    let (floor_y, _) = floor_and_headroom_below(world, nx, nz, deposit.probe_y);
+                    world.column_mut(nx, nz).insert_material(
+                        floor_y,
+                        floor_y + deposit.amount,
+                        deposit.material,
+                    );
+                }
             }
         }
     }
@@ -1048,6 +1081,61 @@ mod tests {
             assert!(
                 neighbor_h < talus_peak,
                 "talus skirt ({neighbor_h}) should stay below center peak ({talus_peak})"
+            );
+        }
+    }
+
+    #[test]
+    fn cave_floor_rubble_slumps_without_exceeding_ceiling_and_conserves_mass() {
+        let mut world = TerrainWorld::default();
+        // Build an underground chamber (floor y=2, ceiling y=9..12) across 5x5 columns,
+        // with a steep 4m tall topsoil rubble pile on the center cave floor (8, 8).
+        for z in 6..=10 {
+            for x in 6..=10 {
+                let col = world.column_mut(x, z);
+                col.insert_material(0.0, 2.0, presets::GRANITE);
+                if (x, z) == (8, 8) {
+                    col.insert_material(2.0, 6.0, presets::TOPSOIL);
+                }
+                col.insert_material(9.0, 12.0, presets::GRANITE);
+            }
+        }
+
+        let vol_before = total_world_volume(&world);
+        let moved = relax_slumping(
+            &mut world,
+            &[ChunkCoord::new(0, 0)],
+            SlumpConfig {
+                iterations: 12,
+                transfer_rate: 0.35,
+                min_transfer: 0.01,
+            },
+        );
+        let vol_after = total_world_volume(&world);
+
+        assert!(
+            moved > 0.5,
+            "expected cave-floor rubble to slump, moved={moved}"
+        );
+        assert!(
+            (vol_before - vol_after).abs() < 1e-3,
+            "cave-floor slumping must conserve mass: before={vol_before}, after={vol_after}"
+        );
+
+        let center_floor = floor_and_headroom_below(&world, 8, 8, 8.9).0;
+        assert!(
+            center_floor < 5.0,
+            "center cave-floor rubble peak should slump down from 6.0, got {center_floor}"
+        );
+        for (nx, nz) in [(7, 8), (9, 8), (8, 7), (8, 9)] {
+            let (n_floor, headroom) = floor_and_headroom_below(&world, nx, nz, 8.9);
+            assert!(
+                n_floor > 2.0 + INTERVAL_EPSILON,
+                "neighbor cave floor ({nx}, {nz}) should receive slumped rubble, got {n_floor}"
+            );
+            assert!(
+                headroom > 2.0,
+                "cave ceiling headroom must be preserved, got {headroom}"
             );
         }
     }
