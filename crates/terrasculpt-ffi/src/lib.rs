@@ -105,10 +105,10 @@ impl From<TsMeshingConfig> for MeshingConfig {
             Self::stepped()
         };
         Self {
-            mode: if cfg.mode == TS_MESH_MODE_SMOOTH {
-                MeshExtractionMode::Smooth
-            } else {
-                MeshExtractionMode::Stepped
+            mode: match cfg.mode {
+                TS_MESH_MODE_SMOOTH => MeshExtractionMode::Smooth,
+                2 => MeshExtractionMode::SurfaceNets,
+                _ => MeshExtractionMode::Stepped,
             },
             stitch_threshold: cfg.stitch_threshold,
             ..base
@@ -126,6 +126,7 @@ impl From<MeshingConfig> for TsMeshingConfig {
             mode: match cfg.mode {
                 MeshExtractionMode::Stepped => TS_MESH_MODE_STEPPED,
                 MeshExtractionMode::Smooth => TS_MESH_MODE_SMOOTH,
+                MeshExtractionMode::SurfaceNets => 2,
             },
             lod: cfg.lod,
             surface_smoothing: cfg.surface_smoothing,
