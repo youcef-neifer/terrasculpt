@@ -47,7 +47,10 @@ pub use sdf::{
     column_signed_distance, sample_sdf, sample_sdf_gradient, sample_sdf_material,
 };
 pub use surface_nets::extract_chunk_surface_nets_with_scratch;
-pub use water::{WaterField, WaterMeshBuffer, WaterMeshVertex, WaterSimConfig, WaterStepReport};
+pub use water::{
+    HydraulicFlowModel, HydraulicFluxContext, ManningFlowModel, VirtualPipeFlowModel, WaterField,
+    WaterMeshBuffer, WaterMeshVertex, WaterSimConfig, WaterStepReport,
+};
 pub use world::{CHUNK_SIZE, Chunk, ChunkCoord, TerrainWorld};
 
 /// Returns the crate semantic version string.
