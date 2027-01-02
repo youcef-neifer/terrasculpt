@@ -19,8 +19,10 @@ pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
 pub use erosion::{
+    BankUndercutConfig, BankUndercutReport, CoupledErosionConfig, CoupledErosionReport,
     DropletErosionConfig, DropletErosionReport, HydraulicErosionConfig, HydraulicErosionField,
-    HydraulicErosionReport, erode_droplets, erode_droplets_with_moisture,
+    HydraulicErosionReport, apply_bank_undercutting, erode_droplets, erode_droplets_with_moisture,
+    step_coupled_erosion_and_mechanics,
 };
 pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
 pub use math::{Vec3, fbm_2d, value_noise_2d};

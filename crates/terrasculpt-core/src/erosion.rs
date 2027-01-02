@@ -16,9 +16,12 @@
 
 use crate::column::INTERVAL_EPSILON;
 use crate::material::{MaterialId, presets};
-use crate::mechanics::MoistureField;
+use crate::mechanics::{
+    CollapseConfig, MechanicsReport, MoistureField, NoopMechanicsHook, SlumpConfig,
+    step_mechanics_with_moisture,
+};
 use crate::water::WaterField;
-use crate::world::TerrainWorld;
+use crate::world::{ChunkCoord, TerrainWorld};
 
 /// Configuration parameters for flux-driven hydraulic erosion.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -852,6 +855,241 @@ pub fn erode_droplets_with_moisture(
     report
 }
 
+/// Configuration for wet thermal weathering and river-bank undercutting
+/// ([`apply_bank_undercutting`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BankUndercutConfig {
+    /// Minimum horizontal water speed (m/s) required to undercut an adjacent
+    /// cliff or bank (default `0.15`).
+    pub min_flow_speed: f32,
+    /// Minimum cliff elevation above the adjacent water surface (world units)
+    /// required to form a basal undercut notch (default `1.2`).
+    pub min_bank_height: f32,
+    /// Basal notch carving rate per second scaled by flow speed and effective
+    /// material erodibility (default `0.65`).
+    pub undercut_rate: f32,
+    /// Maximum vertical notch height carved in a single step (default `1.4`).
+    pub max_notch_height: f32,
+    /// Minimum roof thickness left above the carved notch so tall banks form a
+    /// true 2.5D overhang that can subsequently collapse (default `0.35`).
+    pub min_overhang_thickness: f32,
+    /// When `true`, sample live moisture from [`WaterField`] via
+    /// [`MoistureField`] to soften saturated banks (default `true`).
+    pub use_moisture: bool,
+}
+
+impl Default for BankUndercutConfig {
+    fn default() -> Self {
+        Self {
+            min_flow_speed: 0.15,
+            min_bank_height: 1.2,
+            undercut_rate: 0.65,
+            max_notch_height: 1.4,
+            min_overhang_thickness: 0.35,
+            use_moisture: true,
+        }
+    }
+}
+
+/// Summary statistics returned by [`apply_bank_undercutting`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BankUndercutReport {
+    /// Number of cliff/bank columns whose base was undercut.
+    pub undercut_columns: usize,
+    /// Total solid volume carved from undercut bank bases.
+    pub undercut_volume: f32,
+    /// Number of bank columns that now contain an overhang void (`intervals > 1`).
+    pub overhangs_created: usize,
+}
+
+/// Combined summary returned by [`step_coupled_erosion_and_mechanics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CoupledErosionReport {
+    /// Flux-driven hydraulic erosion and sediment transport summary.
+    pub hydraulic: HydraulicErosionReport,
+    /// Wet bank undercutting summary.
+    pub undercut: BankUndercutReport,
+    /// Moisture-aware overhang collapse and talus slumping summary.
+    pub mechanics: MechanicsReport,
+}
+
+/// Evaluates whether bank column `(nx, nz)` adjacent to flowing water should
+/// receive a basal undercut notch `[lo, hi]`.
+#[allow(clippy::cast_precision_loss)]
+fn compute_bank_notch(
+    world: &TerrainWorld,
+    water: &WaterField,
+    bank: (i32, i32),
+    water_band: (f32, f32),
+    speed: f32,
+    dt: f32,
+    config: BankUndercutConfig,
+) -> Option<(f32, f32)> {
+    let (nx, nz) = bank;
+    let (water_bed, water_surface) = water_band;
+    let min_bank_h = config.min_bank_height.max(0.1);
+    let min_roof = config.min_overhang_thickness.max(0.05);
+
+    let n_col = world.column(nx, nz)?;
+    let n_top = n_col.intervals().last()?.y_max;
+    if n_top < water_surface + min_bank_h {
+        return None;
+    }
+
+    let band_min = water_bed;
+    let band_max = (water_surface + 0.35).min(n_top - min_roof);
+    if band_max <= band_min + INTERVAL_EPSILON {
+        return None;
+    }
+    let target_iv = n_col
+        .intervals()
+        .iter()
+        .find(|iv| iv.y_max > band_min + INTERVAL_EPSILON && iv.y_min < band_max)
+        .copied()?;
+
+    let cs = water.cell_size();
+    let moisture = if config.use_moisture {
+        water.sample(
+            (nx as f32 + 0.5) * cs,
+            band_min.max(target_iv.y_min),
+            (nz as f32 + 0.5) * cs,
+        )
+    } else {
+        0.0
+    };
+    let eff_erod = world.materials().get(target_iv.material).map_or(0.0, |p| {
+        if p.is_indestructible() {
+            0.0
+        } else {
+            p.effective_erodibility(moisture)
+        }
+    });
+    if eff_erod <= 0.0 {
+        return None;
+    }
+
+    let notch_lo = band_min.max(target_iv.y_min);
+    let desired_h = (speed * eff_erod * config.undercut_rate.max(0.0) * dt)
+        .min(config.max_notch_height.max(INTERVAL_EPSILON));
+    let notch_hi = (notch_lo + desired_h)
+        .min(target_iv.y_max)
+        .min(n_top - min_roof);
+    (notch_hi - notch_lo > INTERVAL_EPSILON).then_some((notch_lo, notch_hi))
+}
+
+/// Carves basal undercut notches into steep erodible banks adjacent to flowing
+/// water in `water`, creating 2.5D overhangs that couple directly into
+/// `TerraSculpt`'s overhang collapse and talus rubble spreading.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+pub fn apply_bank_undercutting(
+    world: &mut TerrainWorld,
+    water: &WaterField,
+    dt: f32,
+    config: BankUndercutConfig,
+) -> BankUndercutReport {
+    let mut report = BankUndercutReport::default();
+    let (width, length) = water.dims();
+    if width == 0 || length == 0 || !dt.is_finite() || dt <= 0.0 {
+        return report;
+    }
+
+    let (origin_x, origin_z) = water.origin();
+    let cell_area = water.cell_size() * water.cell_size();
+    let min_speed = config.min_flow_speed.max(0.0);
+    let mut carvings: Vec<(i32, i32, f32, f32)> = Vec::new();
+    let dirs = [(-1_i32, 0_i32), (1, 0), (0, -1), (0, 1)];
+
+    for lz in 0..length {
+        let cz = origin_z + lz as i32;
+        for lx in 0..width {
+            let cx = origin_x + lx as i32;
+            let depth = water.depth_at(cx, cz);
+            if depth <= 1e-3 {
+                continue;
+            }
+            let vel = water.velocity_at(cx, cz);
+            let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
+            if speed < min_speed {
+                continue;
+            }
+            let Some(water_bed) = world
+                .column(cx, cz)
+                .and_then(|c| c.intervals().last())
+                .map(|iv| iv.y_max)
+            else {
+                continue;
+            };
+            let water_band = (water_bed, water_bed + depth);
+
+            for (dx, dz) in dirs {
+                let bank = (cx + dx, cz + dz);
+                if let Some((lo, hi)) =
+                    compute_bank_notch(world, water, bank, water_band, speed, dt, config)
+                {
+                    carvings.push((bank.0, bank.1, lo, hi));
+                }
+            }
+        }
+    }
+
+    for (nx, nz, lo, hi) in carvings {
+        let col = world.column_mut(nx, nz);
+        let removed = col.carve_range(lo, hi);
+        let thick: f32 = removed.iter().map(|s| s.thickness).sum();
+        if thick > INTERVAL_EPSILON {
+            report.undercut_columns += 1;
+            report.undercut_volume += thick * cell_area;
+            if col.intervals().len() > 1 {
+                report.overhangs_created += 1;
+            }
+        }
+    }
+
+    report
+}
+
+/// Bundled configuration for [`step_coupled_erosion_and_mechanics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CoupledErosionConfig {
+    /// Flux-driven hydraulic erosion and sediment transport settings.
+    pub hydraulic: HydraulicErosionConfig,
+    /// River-bank basal undercutting settings.
+    pub undercut: BankUndercutConfig,
+    /// Overhang collapse stability settings.
+    pub collapse: CollapseConfig,
+    /// Talus slumping relaxation settings.
+    pub slump: SlumpConfig,
+}
+
+/// Runs a coupled step of flux-driven hydraulic erosion, wet river-bank
+/// undercutting, and moisture-aware geotechnical mechanics (overhang collapse
+/// and talus slumping) using `water` as the live [`MoistureField`].
+pub fn step_coupled_erosion_and_mechanics(
+    world: &mut TerrainWorld,
+    water: &WaterField,
+    erosion: &mut HydraulicErosionField,
+    dt: f32,
+    config: CoupledErosionConfig,
+) -> CoupledErosionReport {
+    let hydraulic = erosion.step(world, water, dt, config.hydraulic);
+    let undercut = apply_bank_undercutting(world, water, dt, config.undercut);
+    let chunks: Vec<ChunkCoord> = world.chunks().map(|(c, _)| c).collect();
+    let mut hook = NoopMechanicsHook;
+    let mechanics = step_mechanics_with_moisture(
+        world,
+        &chunks,
+        config.slump,
+        config.collapse,
+        water,
+        &mut hook,
+    );
+    CoupledErosionReport {
+        hydraulic,
+        undercut,
+        mechanics,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cast_precision_loss)]
 mod tests {
@@ -1160,5 +1398,72 @@ mod tests {
             found_sand_apron,
             "eroded limestone should deposit weathered SAND on the lower apron"
         );
+    }
+
+    #[test]
+    fn river_flow_undercuts_steep_bank_and_triggers_overhang_collapse() {
+        let mut world =
+            TerrainWorld::new(1.0, crate::material::MaterialRegistry::with_earth_presets());
+
+        // Channel along z in 6..=9 sloping down +X; steep sandy cliff bank at z >= 10.
+        for z in 0..16 {
+            for x in 0..16 {
+                let col = world.column_mut(x, z);
+                col.insert_material(0.0, 2.0, presets::BEDROCK);
+                if (6..=9).contains(&z) {
+                    let bed = 6.0 - (x as f32) * 0.2;
+                    col.insert_material(2.0, bed, presets::GRANITE);
+                } else {
+                    col.insert_material(2.0, 11.0, presets::SAND);
+                }
+            }
+        }
+
+        let mut water = WaterField::from_world_chunks(&world);
+        let mut erosion = HydraulicErosionField::aligned_to(&water);
+        let wcfg = WaterSimConfig::default();
+
+        // Build up fast river current along the channel.
+        for _ in 0..16 {
+            water.add_spring(&world, 2.5, 8.0, 1.5, 0.9, 0.1);
+            let _ = water.step(&world, 0.1, wcfg);
+        }
+
+        // First verify direct undercutting carves a basal notch and creates an overhang.
+        let undercut_rep = apply_bank_undercutting(
+            &mut world,
+            &water,
+            0.25,
+            BankUndercutConfig {
+                undercut_rate: 1.5,
+                ..BankUndercutConfig::default()
+            },
+        );
+        assert!(
+            undercut_rep.undercut_columns > 0,
+            "fast river flow should undercut adjacent sandy cliff bank"
+        );
+        assert!(
+            undercut_rep.overhangs_created > 0,
+            "undercutting a tall bank should carve a basal notch leaving an overhang"
+        );
+
+        // Now run the coupled erosion + undercutting + moisture-aware mechanics step.
+        let coupled = step_coupled_erosion_and_mechanics(
+            &mut world,
+            &water,
+            &mut erosion,
+            0.1,
+            CoupledErosionConfig::default(),
+        );
+        assert!(
+            coupled.mechanics.collapsed_intervals > 0 || coupled.mechanics.slumped_volume > 0.0,
+            "coupled mechanics should collapse or slump the undercut sandy bank"
+        );
+
+        // Bedrock at the base of the cliff must remain intact.
+        let bed_iv = world.column(6, 10).unwrap().intervals()[0];
+        assert_eq!(bed_iv.material, presets::BEDROCK);
+        assert!((bed_iv.y_max - 2.0).abs() < f32::EPSILON);
     }
 }

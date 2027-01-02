@@ -17,9 +17,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use terrasculpt_core::{
-    CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialRegistry,
-    MeshBuffer, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterField, WaterMeshBuffer,
-    WaterSimConfig, WaterTableMoisture, fbm_2d, presets, step_mechanics_with_moisture,
+    CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, DropletErosionConfig, Falloff,
+    MaterialRegistry, MeshBuffer, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterField,
+    WaterMeshBuffer, WaterSimConfig, WaterTableMoisture, erode_droplets_with_moisture, fbm_2d,
+    presets, step_mechanics_with_moisture,
 };
 
 struct MaterialStyle {
@@ -129,6 +130,7 @@ fn populate_base_strata(world: &mut TerrainWorld) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
     let mut world = TerrainWorld::new(0.5, MaterialRegistry::with_earth_presets());
     populate_base_strata(&mut world);
@@ -229,6 +231,23 @@ fn build_showcase_world() -> (TerrainWorld, ShowcaseStats) {
         },
         &water_table,
         &mut events,
+    );
+
+    // 7. Carve natural alpine gullies and weathered alluvial aprons on the NW mountain peak.
+    let _ = erode_droplets_with_moisture(
+        &mut world,
+        9.5,
+        9.5,
+        8.0,
+        900,
+        DropletErosionConfig {
+            erode_speed: 0.38,
+            deposit_speed: 0.32,
+            erode_radius: 1,
+            seed: 0x7E57_2027,
+            ..DropletErosionConfig::default()
+        },
+        Some(&water_table),
     );
 
     let stats = ShowcaseStats {
