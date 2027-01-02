@@ -164,6 +164,164 @@ impl MoistureField for WaterTableMoisture {
     }
 }
 
+/// Context passed to a [`SlopeStabilityModel`] when evaluating the maximum
+/// stable height difference between adjacent columns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlopeStabilityContext<'a> {
+    /// Physical properties of the exposed top interval's material.
+    pub material: &'a crate::material::MaterialProperties,
+    /// Normalized ground moisture in `[0.0, 1.0]` at the interval surface.
+    pub moisture: f32,
+    /// Horizontal spacing between neighboring columns in meters.
+    pub cell_size: f32,
+    /// Vertical thickness of the exposed top interval in meters.
+    pub interval_thickness: f32,
+}
+
+/// Pluggable slope-stability formula governing angle-of-repose / soil slumping.
+pub trait SlopeStabilityModel {
+    /// Returns the maximum stable vertical height difference (meters) across
+    /// `ctx.cell_size`. Return `f32::INFINITY` for self-supporting rock that
+    /// never slumps.
+    fn max_stable_height_diff(&self, ctx: SlopeStabilityContext<'_>) -> f32;
+}
+
+/// Default fast granular slope-stability model using effective angle of repose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AngleOfReposeModel;
+
+impl SlopeStabilityModel for AngleOfReposeModel {
+    #[inline]
+    fn max_stable_height_diff(&self, ctx: SlopeStabilityContext<'_>) -> f32 {
+        let tan = ctx.material.effective_max_slope_tan(ctx.moisture);
+        if tan.is_finite() {
+            tan * ctx.cell_size
+        } else {
+            f32::INFINITY
+        }
+    }
+}
+
+/// Cohesive-frictional Mohr–Coulomb slope stability model incorporating
+/// effective cohesion, internal friction angle, bulk density, and pore-water
+/// weakening.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MohrCoulombSlopeModel {
+    /// Cohesion scale in Pascals for `cohesion == 1.0` (default `25_000.0` Pa).
+    pub cohesion_pa_scale: f32,
+    /// Gravitational acceleration in m/s² (default `9.81`).
+    pub gravity: f32,
+}
+
+impl Default for MohrCoulombSlopeModel {
+    fn default() -> Self {
+        Self {
+            cohesion_pa_scale: 25_000.0,
+            gravity: 9.81,
+        }
+    }
+}
+
+impl SlopeStabilityModel for MohrCoulombSlopeModel {
+    #[inline]
+    fn max_stable_height_diff(&self, ctx: SlopeStabilityContext<'_>) -> f32 {
+        if ctx.material.angle_of_repose_deg >= 89.99 {
+            return f32::INFINITY;
+        }
+        let m = ctx.moisture.clamp(0.0, 1.0);
+        let eff_c = ctx.material.effective_cohesion(m);
+        let tan_phi = ctx.material.effective_max_slope_tan(m);
+        if !tan_phi.is_finite() {
+            return f32::INFINITY;
+        }
+        let c_pa = eff_c * self.cohesion_pa_scale.max(0.0);
+        let unit_weight = (ctx.material.density.max(1.0) * self.gravity.max(0.1)).max(1.0);
+        // Critical vertical cut height contribution (2 c' / (rho * g)) reduced by pore saturation.
+        let pore_factor = (1.0 - 0.5 * m * ctx.material.porosity).clamp(0.1, 1.0);
+        let cohesive_height = (2.0 * c_pa / unit_weight) * pore_factor;
+        (tan_phi * ctx.cell_size + cohesive_height).max(0.0)
+    }
+}
+
+/// Context passed to an [`OverhangStabilityModel`] when determining how far a
+/// suspended ceiling or cliff overhang can reach from grounded support.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverhangStabilityContext<'a> {
+    /// Physical properties of the suspended interval's material.
+    pub material: &'a crate::material::MaterialProperties,
+    /// Normalized ground moisture in `[0.0, 1.0]` at the interval midpoint.
+    pub moisture: f32,
+    /// Vertical thickness of this suspended interval in meters.
+    pub roof_thickness: f32,
+    /// Total solid thickness resting directly above this interval in meters.
+    pub overburden_thickness: f32,
+    /// Horizontal cell spacing in meters.
+    pub cell_size: f32,
+    /// Configured maximum horizontal reach in columns for cohesion `1.0`.
+    pub max_cohesion_span: usize,
+}
+
+/// Pluggable structural overhang / cave-roof stability formula.
+pub trait OverhangStabilityModel {
+    /// Returns the maximum supported horizontal distance (in columns) from a
+    /// grounded column before this interval collapses.
+    fn max_supported_span(&self, ctx: OverhangStabilityContext<'_>) -> usize;
+}
+
+/// Default fast overhang stability model scaling `max_cohesion_span` linearly
+/// with effective material cohesion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CohesionSpanModel;
+
+impl OverhangStabilityModel for CohesionSpanModel {
+    #[inline]
+    fn max_supported_span(&self, ctx: OverhangStabilityContext<'_>) -> usize {
+        let eff_c = ctx.material.effective_cohesion(ctx.moisture);
+        max_supported_span(eff_c, ctx.max_cohesion_span)
+    }
+}
+
+/// Beam-bending overhang stability model accounting for roof thickness and
+/// overburden weight ($\sigma = \rho g h$): thicker roofs span wider while heavy
+/// overburden reduces the unsupported span.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverburdenBeamModel {
+    /// Reference roof thickness in meters where span matches `CohesionSpanModel` (default `1.5`).
+    pub reference_thickness: f32,
+    /// Overburden load sensitivity factor (default `0.35`).
+    pub overburden_penalty: f32,
+}
+
+impl Default for OverburdenBeamModel {
+    fn default() -> Self {
+        Self {
+            reference_thickness: 1.5,
+            overburden_penalty: 0.35,
+        }
+    }
+}
+
+impl OverhangStabilityModel for OverburdenBeamModel {
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn max_supported_span(&self, ctx: OverhangStabilityContext<'_>) -> usize {
+        let eff_c = ctx.material.effective_cohesion(ctx.moisture);
+        if eff_c <= 0.0 || ctx.max_cohesion_span == 0 {
+            return 0;
+        }
+        let ref_t = self.reference_thickness.max(0.1);
+        let thick_ratio = (ctx.roof_thickness.max(0.05) / ref_t).sqrt();
+        let load_ratio =
+            1.0 + self.overburden_penalty.max(0.0) * (ctx.overburden_thickness / ref_t);
+        let raw = (eff_c * ctx.max_cohesion_span as f32 * thick_ratio / load_ratio).floor();
+        (raw.max(0.0) as usize).min(ctx.max_cohesion_span * 2)
+    }
+}
+
 /// Summary returned by [`step_mechanics`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MechanicsReport {
@@ -227,12 +385,27 @@ struct SlumpDeposit {
 /// while respecting overhead ceiling headroom and strictly conserving volume.
 ///
 /// Returns the total volume redistributed across all iterations.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+/// Performs localized angle-of-repose thermal relaxation over columns in
+/// `chunks` using `moisture` to modulate material repose angles, conserving
+/// total volume.
 pub fn relax_slumping_with_moisture<M: MoistureField + ?Sized>(
     world: &mut TerrainWorld,
     chunks: &[ChunkCoord],
     config: SlumpConfig,
     moisture: &M,
+) -> f32 {
+    relax_slumping_with_model(world, chunks, config, moisture, &AngleOfReposeModel)
+}
+
+/// Performs localized slope relaxation over columns in `chunks` using a
+/// caller-supplied [`SlopeStabilityModel`] formula, conserving total volume.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub fn relax_slumping_with_model<M: MoistureField + ?Sized, S: SlopeStabilityModel + ?Sized>(
+    world: &mut TerrainWorld,
+    chunks: &[ChunkCoord],
+    config: SlumpConfig,
+    moisture: &M,
+    slope_model: &S,
 ) -> f32 {
     if chunks.is_empty() || config.iterations == 0 {
         return 0.0;
@@ -275,12 +448,15 @@ pub fn relax_slumping_with_moisture<M: MoistureField + ?Sized>(
                     top_iv.y_max,
                     (cz as f32 + 0.5) * cell,
                 );
-                let slope_tan = props.effective_max_slope_tan(m);
-                if !slope_tan.is_finite() {
+                let max_diff = slope_model.max_stable_height_diff(SlopeStabilityContext {
+                    material: props,
+                    moisture: m,
+                    cell_size: cell,
+                    interval_thickness: top_iv.thickness(),
+                });
+                if !max_diff.is_finite() {
                     continue;
                 }
-
-                let max_diff = slope_tan * cell;
                 let mut lower_neighbors: [(i32, i32, f32, f32, f32); 4] =
                     [(0, 0, 0.0, 0.0, 0.0); 4];
                 let mut count = 0usize;
@@ -405,6 +581,26 @@ pub fn resolve_overhang_collapse_with_moisture<
     moisture: &M,
     hook: &mut H,
 ) -> (usize, f32) {
+    resolve_overhang_collapse_with_model(world, chunks, config, moisture, &CohesionSpanModel, hook)
+}
+
+/// Checks structural support for all suspended intervals within `chunks` using
+/// a caller-supplied [`OverhangStabilityModel`] formula, collapsing any span
+/// whose distance from grounded support exceeds its stability limit.
+///
+/// Returns `(collapsed_intervals, collapsed_volume)`.
+pub fn resolve_overhang_collapse_with_model<
+    H: MechanicsHook + ?Sized,
+    M: MoistureField + ?Sized,
+    O: OverhangStabilityModel + ?Sized,
+>(
+    world: &mut TerrainWorld,
+    chunks: &[ChunkCoord],
+    config: CollapseConfig,
+    moisture: &M,
+    overhang_model: &O,
+    hook: &mut H,
+) -> (usize, f32) {
     if chunks.is_empty() {
         return (0, 0.0);
     }
@@ -447,8 +643,12 @@ pub fn resolve_overhang_collapse_with_moisture<
         intervals_map.insert((cx, cz), ivs);
     }
 
-    let dist_map =
-        propagate_support_distances(&intervals_map, dist_map, queue, config.max_cohesion_span);
+    let dist_map = propagate_support_distances(
+        &intervals_map,
+        dist_map,
+        queue,
+        config.max_cohesion_span * 2,
+    );
 
     let cell = world.cell_size();
     let cell_area = cell * cell;
@@ -460,6 +660,7 @@ pub fn resolve_overhang_collapse_with_moisture<
         &dist_map,
         config.max_cohesion_span,
         moisture,
+        overhang_model,
     );
 
     let mut collapsed_intervals = 0usize;
@@ -570,8 +771,8 @@ fn settle_rubble_talus(
 
 /// Identifies intervals in `target_set` that exceed their material's effective
 /// cohesion reach without resting on a stable lower interval in the same column.
-#[allow(clippy::cast_precision_loss)]
-fn collect_unsupported_intervals<M: MoistureField + ?Sized>(
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+fn collect_unsupported_intervals<M: MoistureField + ?Sized, O: OverhangStabilityModel + ?Sized>(
     world: &TerrainWorld,
     columns: &[(i32, i32)],
     target_set: &HashSet<ChunkCoord>,
@@ -579,6 +780,7 @@ fn collect_unsupported_intervals<M: MoistureField + ?Sized>(
     dist_map: &HashMap<NodeKey, usize>,
     max_cohesion_span: usize,
     moisture: &M,
+    overhang_model: &O,
 ) -> Vec<(i32, i32, Interval)> {
     let cell = world.cell_size();
     let mut to_collapse = Vec::new();
@@ -607,11 +809,21 @@ fn collect_unsupported_intervals<M: MoistureField + ?Sized>(
                 continue;
             }
             let m = moisture.sample(wx, f32::midpoint(iv.y_min, iv.y_max), wz);
-            let cohesion = world
-                .materials()
-                .get(iv.material)
-                .map_or(0.0, |mat| mat.effective_cohesion(m));
-            let max_span = max_supported_span(cohesion, max_cohesion_span);
+            let overburden_thickness: f32 = ivs[(idx + 1)..]
+                .iter()
+                .take_while(|above| above.y_min >= iv.y_max - INTERVAL_EPSILON)
+                .map(Interval::thickness)
+                .sum();
+            let max_span = world.materials().get(iv.material).map_or(0, |mat| {
+                overhang_model.max_supported_span(OverhangStabilityContext {
+                    material: mat,
+                    moisture: m,
+                    roof_thickness: iv.thickness(),
+                    overburden_thickness,
+                    cell_size: cell,
+                    max_cohesion_span,
+                })
+            });
             if support_dist > max_span {
                 to_collapse.push((cx, cz, iv));
                 lower_stable = false;
@@ -1138,5 +1350,79 @@ mod tests {
                 "cave ceiling headroom must be preserved, got {headroom}"
             );
         }
+    }
+
+    #[test]
+    fn mohr_coulomb_slope_model_holds_cohesive_clay_steeper_than_granular_repose() {
+        let build_clay_step = || {
+            let mut world = TerrainWorld::new(1.0, crate::MaterialRegistry::with_earth_presets());
+            for z in 0..8 {
+                for x in 0..8 {
+                    let h = if x < 4 { 6.0 } else { 3.5 };
+                    world
+                        .column_mut(x, z)
+                        .insert_material(0.0, h, presets::CLAY);
+                }
+            }
+            world
+        };
+        let chunks = vec![ChunkCoord::new(0, 0)];
+        let cfg = SlumpConfig {
+            iterations: 8,
+            transfer_rate: 0.4,
+            min_transfer: 0.01,
+        };
+
+        let mut world_repose = build_clay_step();
+        let moved_repose = relax_slumping_with_model(
+            &mut world_repose,
+            &chunks,
+            cfg,
+            &UniformMoisture::DRY,
+            &AngleOfReposeModel,
+        );
+
+        let mut world_mc = build_clay_step();
+        let moved_mc = relax_slumping_with_model(
+            &mut world_mc,
+            &chunks,
+            cfg,
+            &UniformMoisture::DRY,
+            &MohrCoulombSlopeModel::default(),
+        );
+
+        assert!(
+            moved_repose > moved_mc,
+            "expected Mohr–Coulomb cohesion to hold clay steeper than pure angle-of-repose (repose={moved_repose:.2}, mc={moved_mc:.2})"
+        );
+    }
+
+    #[test]
+    fn overburden_beam_model_supports_thick_roof_better_than_thin_loaded_roof() {
+        let mats = crate::MaterialRegistry::with_earth_presets();
+        let limestone = mats.get(presets::LIMESTONE).expect("limestone preset");
+        let model = OverburdenBeamModel::default();
+
+        let thick_unloaded = model.max_supported_span(OverhangStabilityContext {
+            material: limestone,
+            moisture: 0.0,
+            roof_thickness: 3.5,
+            overburden_thickness: 0.0,
+            cell_size: 1.0,
+            max_cohesion_span: 6,
+        });
+        let thin_overburdened = model.max_supported_span(OverhangStabilityContext {
+            material: limestone,
+            moisture: 0.0,
+            roof_thickness: 0.5,
+            overburden_thickness: 6.0,
+            cell_size: 1.0,
+            max_cohesion_span: 6,
+        });
+
+        assert!(
+            thick_unloaded > thin_overburdened,
+            "expected thick unloaded roof (span={thick_unloaded}) to exceed thin overburdened roof (span={thin_overburdened})"
+        );
     }
 }

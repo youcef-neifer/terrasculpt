@@ -23,6 +23,99 @@ use crate::mechanics::{
 use crate::water::WaterField;
 use crate::world::{ChunkCoord, TerrainWorld};
 
+/// Context passed to an [`ErosionTransportModel`] when computing local sediment
+/// transport capacity for a wet column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ErosionTransportContext<'a> {
+    /// Local water depth in meters.
+    pub depth: f32,
+    /// Local horizontal flow speed `|v|` in m/s.
+    pub speed: f32,
+    /// Effective local surface slope `max(sin(alpha), min_slope)`.
+    pub sin_slope: f32,
+    /// Physical properties of the exposed top stratum, if present.
+    pub material: Option<&'a crate::material::MaterialProperties>,
+    /// Active [`HydraulicErosionConfig`].
+    pub config: HydraulicErosionConfig,
+}
+
+/// Pluggable hydraulic sediment transport capacity formula for [`HydraulicErosionField`].
+pub trait ErosionTransportModel {
+    /// Returns the local equilibrium sediment transport capacity (vertical world units).
+    fn transport_capacity(&self, ctx: ErosionTransportContext<'_>) -> f32;
+}
+
+/// Default fast stream-power sediment transport capacity model:
+/// `C = K_c * sin_slope * speed * clamp(depth / depth_scale, 0, 1)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamPowerCapacityModel;
+
+impl ErosionTransportModel for StreamPowerCapacityModel {
+    #[inline]
+    fn transport_capacity(&self, ctx: ErosionTransportContext<'_>) -> f32 {
+        let cap_k = ctx.config.sediment_capacity.max(0.0);
+        let depth_scale = ctx.config.depth_scale.max(1e-4);
+        let depth_factor = (ctx.depth / depth_scale).clamp(0.0, 1.0);
+        (cap_k * ctx.sin_slope * ctx.speed * depth_factor).max(0.0)
+    }
+}
+
+/// Shields critical bed-shear-stress sediment transport model.
+///
+/// Computes bed shear stress `tau_b = rho_w * g * depth * sin_slope` and compares
+/// it against a material-dependent critical shear threshold `tau_c` scaled by
+/// material hardness and cohesion. Returns `0.0` when `tau_b <= tau_c`,
+/// preventing gentle runoff from unrealistically eroding hard rock strata.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShieldsShearTransportModel {
+    /// Water density in kg/m³ (default `1000.0`).
+    pub water_density: f32,
+    /// Gravitational acceleration in m/s² (default `9.81`).
+    pub gravity: f32,
+    /// Base critical shear stress in Pascals for loose sand (default `2.0` Pa).
+    pub base_critical_shear_pa: f32,
+    /// Critical shear multiplier per unit of material hardness (default `45.0` Pa).
+    pub hardness_shear_pa: f32,
+    /// Excess-shear transport coefficient (default `0.0025`).
+    pub transport_coeff: f32,
+}
+
+impl Default for ShieldsShearTransportModel {
+    fn default() -> Self {
+        Self {
+            water_density: 1000.0,
+            gravity: 9.81,
+            base_critical_shear_pa: 2.0,
+            hardness_shear_pa: 45.0,
+            transport_coeff: 0.0025,
+        }
+    }
+}
+
+impl ErosionTransportModel for ShieldsShearTransportModel {
+    #[inline]
+    fn transport_capacity(&self, ctx: ErosionTransportContext<'_>) -> f32 {
+        if ctx.depth <= 1e-6 || ctx.speed <= 1e-6 {
+            return 0.0;
+        }
+        let tau_bed =
+            self.water_density.max(1.0) * self.gravity.max(0.1) * ctx.depth * ctx.sin_slope;
+        let tau_crit = ctx.material.map_or(self.base_critical_shear_pa, |m| {
+            if m.is_indestructible() {
+                f32::INFINITY
+            } else {
+                self.base_critical_shear_pa
+                    + self.hardness_shear_pa * m.hardness.max(0.0) * (0.5 + m.cohesion)
+            }
+        });
+        let excess = tau_bed - tau_crit;
+        if !excess.is_finite() || excess <= 0.0 {
+            return 0.0;
+        }
+        (self.transport_coeff.max(0.0) * excess.powf(1.5) * ctx.speed.max(0.0)).max(0.0)
+    }
+}
+
 /// Configuration parameters for flux-driven hydraulic erosion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HydraulicErosionConfig {
@@ -152,17 +245,30 @@ impl HydraulicErosionField {
     }
 
     /// Advances hydraulic erosion, deposition, and flux-driven sediment
-    /// transport by `dt` seconds.
+    /// transport by `dt` seconds using the default [`StreamPowerCapacityModel`].
     ///
     /// Typically called immediately after [`WaterField::step`] so fluxes and
     /// velocities reflect the latest surface flow.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn step(
         &mut self,
         world: &mut TerrainWorld,
         water: &WaterField,
         dt: f32,
         config: HydraulicErosionConfig,
+    ) -> HydraulicErosionReport {
+        self.step_with_model(world, water, dt, config, &StreamPowerCapacityModel)
+    }
+
+    /// Advances hydraulic erosion, deposition, and flux-driven sediment
+    /// transport by `dt` seconds using a caller-supplied [`ErosionTransportModel`].
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn step_with_model<E: ErosionTransportModel + ?Sized>(
+        &mut self,
+        world: &mut TerrainWorld,
+        water: &WaterField,
+        dt: f32,
+        config: HydraulicErosionConfig,
+        transport_model: &E,
     ) -> HydraulicErosionReport {
         let mut report = HydraulicErosionReport::default();
         if self.width == 0 || self.length == 0 || !dt.is_finite() || dt <= 0.0 {
@@ -171,7 +277,7 @@ impl HydraulicErosionField {
         }
 
         self.sync_heights(world);
-        self.apply_erosion_and_deposition(world, water, dt, config, &mut report);
+        self.apply_erosion_and_deposition(world, water, dt, config, transport_model, &mut report);
         self.advect_sediment(water, dt, config, &mut report);
         report.suspended_volume = self.total_suspended_volume();
         report
@@ -237,19 +343,19 @@ impl HydraulicErosionField {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
-        clippy::cast_precision_loss
+        clippy::cast_precision_loss,
+        clippy::too_many_arguments
     )]
-    fn apply_erosion_and_deposition(
+    fn apply_erosion_and_deposition<E: ErosionTransportModel + ?Sized>(
         &mut self,
         world: &mut TerrainWorld,
         water: &WaterField,
         dt: f32,
         config: HydraulicErosionConfig,
+        transport_model: &E,
         report: &mut HydraulicErosionReport,
     ) {
-        let cap_k = config.sediment_capacity.max(0.0);
         let min_slope = config.min_slope.clamp(0.0, 1.0);
-        let depth_scale = config.depth_scale.max(1e-4);
         let max_erode = config.max_erosion_per_step.max(0.0);
         let dt_scale = dt.clamp(0.0, 1.0);
         let cell_area = self.cell_size * self.cell_size;
@@ -269,8 +375,17 @@ impl HydraulicErosionField {
                 let vel = water.velocity_at(cx, cz);
                 let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
                 let sin_alpha = self.local_sin_slope(lx, lz, h).max(min_slope);
-                let depth_factor = (depth / depth_scale).clamp(0.0, 1.0);
-                let capacity = cap_k * sin_alpha * speed * depth_factor;
+                let top_mat_props = world
+                    .column(cx, cz)
+                    .and_then(|col| col.intervals().last())
+                    .and_then(|iv| world.materials().get(iv.material));
+                let capacity = transport_model.transport_capacity(ErosionTransportContext {
+                    depth,
+                    speed,
+                    sin_slope: sin_alpha,
+                    material: top_mat_props,
+                    config,
+                });
 
                 let sed = self.suspended[idx];
                 if capacity > sed && depth > 1e-6 && max_erode > INTERVAL_EPSILON {
@@ -1465,5 +1580,79 @@ mod tests {
         let bed_iv = world.column(6, 10).unwrap().intervals()[0];
         assert_eq!(bed_iv.material, presets::BEDROCK);
         assert!((bed_iv.y_max - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn shields_shear_model_spares_hard_granite_below_critical_shear_while_eroding_sand() {
+        let mats = crate::MaterialRegistry::with_earth_presets();
+        let sand = mats.get(presets::SAND).expect("sand");
+        let granite = mats.get(presets::GRANITE).expect("granite");
+        let shields = ShieldsShearTransportModel::default();
+        let cfg = HydraulicErosionConfig::default();
+
+        // Gentle shallow runoff: tau_bed = 1000 * 9.81 * 0.08 * 0.04 ≈ 31.4 Pa.
+        // Above sand threshold (~4 Pa), well below granite threshold (~300+ Pa).
+        let cap_sand = shields.transport_capacity(ErosionTransportContext {
+            depth: 0.08,
+            speed: 0.8,
+            sin_slope: 0.04,
+            material: Some(sand),
+            config: cfg,
+        });
+        let cap_granite = shields.transport_capacity(ErosionTransportContext {
+            depth: 0.08,
+            speed: 0.8,
+            sin_slope: 0.04,
+            material: Some(granite),
+            config: cfg,
+        });
+        assert!(
+            cap_sand > 0.0,
+            "expected sand to erode above Shields threshold"
+        );
+        assert!(
+            cap_granite.abs() < 1e-6,
+            "expected hard granite to remain intact below critical shear, got {cap_granite}"
+        );
+    }
+
+    #[test]
+    fn custom_erosion_transport_model_plugs_into_step_with_model() {
+        struct ZeroCapacityModel;
+        impl ErosionTransportModel for ZeroCapacityModel {
+            fn transport_capacity(&self, _ctx: ErosionTransportContext<'_>) -> f32 {
+                0.0
+            }
+        }
+
+        let mut world = TerrainWorld::new(1.0, crate::MaterialRegistry::with_earth_presets());
+        for z in 0..8 {
+            for x in 0..8 {
+                #[allow(clippy::cast_precision_loss)]
+                let h = 10.0 - x as f32 * 0.4;
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::SAND);
+            }
+        }
+        let mut water = WaterField::from_world_chunks(&world);
+        for z in 1..7 {
+            water.add_water(1, z, 1.0);
+        }
+        let _ = water.step(&world, 0.1, WaterSimConfig::default());
+
+        let mut erosion = HydraulicErosionField::aligned_to(&water);
+        let rep = erosion.step_with_model(
+            &mut world,
+            &water,
+            0.1,
+            HydraulicErosionConfig::default(),
+            &ZeroCapacityModel,
+        );
+        assert!(
+            rep.eroded_volume.abs() < 1e-6,
+            "expected zero erosion with ZeroCapacityModel, got {}",
+            rep.eroded_volume
+        );
     }
 }
