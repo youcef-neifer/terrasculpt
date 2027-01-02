@@ -32,6 +32,10 @@ pub enum SdfBoundaryMode {
     /// populated neighbor in that neighborhood, avoiding artificial drop-offs at
     /// chunk or world edges.
     ClampEdge,
+    /// Intersects the smooth clamped terrain surface with sharp vertical planar
+    /// cut walls at the boundary between populated and unallocated columns,
+    /// eliminating rounded perimeter bevels for clean geological cross-sections.
+    CrispCut,
 }
 
 /// Configuration parameters for continuous 3D SDF evaluation over a [`TerrainWorld`].
@@ -180,19 +184,71 @@ pub fn sample_sdf(world: &TerrainWorld, x: f32, y: f32, z: f32, config: SdfConfi
         sample_column_clamped(world, x0 + 1, z0 + 1, y, band),
     ];
 
-    let vals = match config.boundary_mode {
-        SdfBoundaryMode::OpenAir => [
-            raw[0].unwrap_or(band),
-            raw[1].unwrap_or(band),
-            raw[2].unwrap_or(band),
-            raw[3].unwrap_or(band),
-        ],
-        SdfBoundaryMode::ClampEdge => resolve_clamped_corners(raw, band),
-    };
+    evaluate_sdf_corners(raw, tx, tz, cs, band, config.boundary_mode)
+}
 
-    let dx0 = vals[0] + (vals[1] - vals[0]) * tx;
-    let dx1 = vals[2] + (vals[3] - vals[2]) * tx;
-    dx0 + (dx1 - dx0) * tz
+#[inline]
+fn evaluate_sdf_corners(
+    raw: [Option<f32>; 4],
+    tx: f32,
+    tz: f32,
+    cs: f32,
+    band: f32,
+    boundary_mode: SdfBoundaryMode,
+) -> f32 {
+    match boundary_mode {
+        SdfBoundaryMode::OpenAir => {
+            let vals = [
+                raw[0].unwrap_or(band),
+                raw[1].unwrap_or(band),
+                raw[2].unwrap_or(band),
+                raw[3].unwrap_or(band),
+            ];
+            let dx0 = vals[0] + (vals[1] - vals[0]) * tx;
+            let dx1 = vals[2] + (vals[3] - vals[2]) * tx;
+            dx0 + (dx1 - dx0) * tz
+        }
+        SdfBoundaryMode::ClampEdge => {
+            let vals = resolve_clamped_corners(raw, band);
+            let dx0 = vals[0] + (vals[1] - vals[0]) * tx;
+            let dx1 = vals[2] + (vals[3] - vals[2]) * tx;
+            dx0 + (dx1 - dx0) * tz
+        }
+        SdfBoundaryMode::CrispCut => {
+            let present = [
+                raw[0].is_some(),
+                raw[1].is_some(),
+                raw[2].is_some(),
+                raw[3].is_some(),
+            ];
+            if !present.iter().any(|&p| p) {
+                return band;
+            }
+            let vals = resolve_clamped_corners(raw, band);
+            let dx0 = vals[0] + (vals[1] - vals[0]) * tx;
+            let dx1 = vals[2] + (vals[3] - vals[2]) * tx;
+            let d_terrain = dx0 + (dx1 - dx0) * tz;
+            if present.iter().all(|&p| p) {
+                return d_terrain;
+            }
+            let has_x0 = present[0] || present[2];
+            let has_x1 = present[1] || present[3];
+            let has_z0 = present[0] || present[1];
+            let has_z1 = present[2] || present[3];
+            let mut d_cut = -band;
+            if has_x0 && !has_x1 {
+                d_cut = d_cut.max((tx - 0.5) * cs);
+            } else if !has_x0 && has_x1 {
+                d_cut = d_cut.max((0.5 - tx) * cs);
+            }
+            if has_z0 && !has_z1 {
+                d_cut = d_cut.max((tz - 0.5) * cs);
+            } else if !has_z0 && has_z1 {
+                d_cut = d_cut.max((0.5 - tz) * cs);
+            }
+            d_terrain.max(d_cut).clamp(-band, band)
+        }
+    }
 }
 
 /// Computes the outward-pointing unit surface normal (`∇SDF / |∇SDF|`) at world
@@ -461,18 +517,8 @@ impl ChunkSdfGrid {
                         sample_stack_clamped(cols[2], wy, band),
                         sample_stack_clamped(cols[3], wy, band),
                     ];
-                    let vals = match config.boundary_mode {
-                        SdfBoundaryMode::OpenAir => [
-                            raw[0].unwrap_or(band),
-                            raw[1].unwrap_or(band),
-                            raw[2].unwrap_or(band),
-                            raw[3].unwrap_or(band),
-                        ],
-                        SdfBoundaryMode::ClampEdge => resolve_clamped_corners(raw, band),
-                    };
-                    let dx0 = vals[0] + (vals[1] - vals[0]) * tx;
-                    let dx1 = vals[2] + (vals[3] - vals[2]) * tx;
-                    self.values[col_base + sy] = dx0 + (dx1 - dx0) * tz;
+                    self.values[col_base + sy] =
+                        evaluate_sdf_corners(raw, tx, tz, cs, band, config.boundary_mode);
                 }
             }
         }

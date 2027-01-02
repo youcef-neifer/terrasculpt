@@ -457,7 +457,8 @@ fn extract_full_mesh(world: &TerrainWorld) -> MeshBuffer {
     coords.sort_unstable();
 
     let mut scratch = terrasculpt_core::ChunkSdfGrid::new();
-    let sdf_config = terrasculpt_core::SdfConfig::default();
+    let sdf_config = terrasculpt_core::SdfConfig::default()
+        .with_boundary_mode(terrasculpt_core::SdfBoundaryMode::CrispCut);
     for coord in coords {
         terrasculpt_core::extract_chunk_surface_nets_with_scratch(
             world,
@@ -724,14 +725,14 @@ fn render_scene(
         .vertices
         .iter()
         .map(|v| {
-            let c0 = material_rgb(v.material);
-            let c1 = material_rgb(v.blend_material);
-            let t = v.blend_weight.clamp(0.0, 1.0);
-            let col = [
-                c0[0] + (c1[0] - c0[0]) * t,
-                c0[1] + (c1[1] - c0[1]) * t,
-                c0[2] + (c1[2] - c0[2]) * t,
-            ];
+            let mut col = [0.0_f32; 3];
+            for k in 0..4 {
+                let c = material_rgb(v.splat_materials[k]);
+                let w = v.splat_weights[k];
+                col[0] += c[0] * w;
+                col[1] += c[1] * w;
+                col[2] += c[2] * w;
+            }
             ShadeVert {
                 pos: v.position,
                 norm: v.normal,

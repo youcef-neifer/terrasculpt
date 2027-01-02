@@ -22,12 +22,16 @@ pub struct MeshVertex {
     pub position: [f32; 3],
     /// Outward-facing unit surface normal `[nx, ny, nz]`.
     pub normal: [f32; 3],
-    /// Primary material identifier for this face.
+    /// Primary material identifier for this face (highest splat weight).
     pub material: MaterialId,
     /// Secondary material blended at this vertex across strata transitions.
     pub blend_material: MaterialId,
     /// Blend factor in `[0.0, 1.0]` weighting `blend_material` over `material`.
     pub blend_weight: f32,
+    /// Top-4 geological materials influencing this vertex, sorted descending by weight.
+    pub splat_materials: [MaterialId; 4],
+    /// Normalized 4-channel material blend weights summing to `1.0`.
+    pub splat_weights: [f32; 4],
 }
 
 /// Abstract geometry sink allowing host engines to receive extracted quads
@@ -64,6 +68,50 @@ pub trait MeshSink {
     ) {
         let _ = (blend_materials, blend_weights);
         self.push_smooth_quad(positions, normals, material);
+    }
+
+    /// Receives a counter-clockwise outward-facing quad (`v0, v1, v2, v3`)
+    /// with per-vertex normals and full 4-channel normalized material splat weights.
+    ///
+    /// Defaults to delegating to [`Self::push_blended_quad`] using the top two
+    /// channels so existing 2-way sinks remain fully compatible.
+    fn push_splat_quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        normals: [[f32; 3]; 4],
+        splat_materials: [[MaterialId; 4]; 4],
+        splat_weights: [[f32; 4]; 4],
+    ) {
+        let primary = splat_materials[0][0];
+        let mut blend_mats = [primary; 4];
+        let mut blend_ws = [0.0_f32; 4];
+        for i in 0..4 {
+            let m0 = splat_materials[i][0];
+            let m1 = splat_materials[i][1];
+            let w0 = splat_weights[i][0];
+            let w1 = splat_weights[i][1];
+            if m0 == primary {
+                blend_mats[i] = m1;
+                let denom = w0 + w1;
+                blend_ws[i] = if denom > 1e-5 {
+                    (w1 / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            } else if m1 == primary {
+                blend_mats[i] = m0;
+                let denom = w0 + w1;
+                blend_ws[i] = if denom > 1e-5 {
+                    (w0 / denom).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+            } else {
+                blend_mats[i] = m0;
+                blend_ws[i] = 1.0;
+            }
+        }
+        self.push_blended_quad(positions, normals, primary, blend_mats, blend_ws);
     }
 }
 
@@ -136,12 +184,82 @@ impl MeshSink for MeshBuffer {
             } else {
                 0.0
             };
+            let bm = blend_materials[i];
+            let (splat_materials, splat_weights) = if bm == material || w <= 1e-6 {
+                ([material; 4], [1.0, 0.0, 0.0, 0.0])
+            } else if w >= 1.0 - 1e-6 {
+                ([bm; 4], [1.0, 0.0, 0.0, 0.0])
+            } else if 1.0 - w >= w {
+                ([material, bm, material, material], [1.0 - w, w, 0.0, 0.0])
+            } else {
+                ([bm, material, bm, bm], [w, 1.0 - w, 0.0, 0.0])
+            };
             self.vertices.push(MeshVertex {
                 position: positions[i],
                 normal: normals[i],
                 material,
-                blend_material: blend_materials[i],
+                blend_material: bm,
                 blend_weight: w,
+                splat_materials,
+                splat_weights,
+            });
+        }
+        let d02 = (positions[0][1] - positions[2][1]).abs();
+        let d13 = (positions[1][1] - positions[3][1]).abs();
+        if d02 <= d13 + 1e-5 {
+            self.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        } else {
+            self.indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 3,
+                base + 1,
+                base + 2,
+                base + 3,
+            ]);
+        }
+    }
+
+    fn push_splat_quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        normals: [[f32; 3]; 4],
+        splat_materials: [[MaterialId; 4]; 4],
+        splat_weights: [[f32; 4]; 4],
+    ) {
+        let Ok(base) = u32::try_from(self.vertices.len()) else {
+            return;
+        };
+        for i in 0..4 {
+            let mats = splat_materials[i];
+            let mut ws = splat_weights[i];
+            let mut sum = 0.0_f32;
+            for w in &mut ws {
+                *w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+                sum += *w;
+            }
+            if sum > 1e-6 {
+                for w in &mut ws {
+                    *w /= sum;
+                }
+            } else {
+                ws = [1.0, 0.0, 0.0, 0.0];
+            }
+            let top2_sum = ws[0] + ws[1];
+            let (blend_material, blend_weight) = if mats[1] != mats[0] && top2_sum > 1e-5 {
+                (mats[1], (ws[1] / top2_sum).clamp(0.0, 1.0))
+            } else {
+                (mats[0], 0.0)
+            };
+            self.vertices.push(MeshVertex {
+                position: positions[i],
+                normal: normals[i],
+                material: mats[0],
+                blend_material,
+                blend_weight,
+                splat_materials: mats,
+                splat_weights: ws,
             });
         }
         let d02 = (positions[0][1] - positions[2][1]).abs();
