@@ -67,6 +67,10 @@ pub struct MaterialProperties {
     /// Positive values model capillary binding (e.g., damp sand holding steeper
     /// slopes); negative values model softening (e.g., slippery wet clay).
     pub wet_cohesion_delta: f32,
+    /// Hydraulic conductivity / permeability in `[0.0, 1.0]` controlling how
+    /// rapidly surface water infiltrates and groundwater seeps laterally through
+    /// this stratum (`0.0` = impermeable bedrock, `1.0` = loose gravel/sand).
+    pub permeability: f32,
 }
 
 impl MaterialProperties {
@@ -91,6 +95,7 @@ impl MaterialProperties {
             density: density.max(1.0),
             porosity: 0.0,
             wet_cohesion_delta: 0.0,
+            permeability: 0.2,
         }
     }
 
@@ -104,6 +109,17 @@ impl MaterialProperties {
         };
         self.wet_cohesion_delta = if wet_cohesion_delta.is_finite() {
             wet_cohesion_delta.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Configures hydraulic `permeability` clamped to `[0.0, 1.0]`.
+    #[must_use]
+    pub fn with_permeability(mut self, permeability: f32) -> Self {
+        self.permeability = if permeability.is_finite() {
+            permeability.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -188,32 +204,38 @@ impl MaterialRegistry {
         let mut reg = Self::new();
         let id = reg.register(
             MaterialProperties::new("topsoil", 0.25, 0.20, 40.0, 1300.0)
-                .with_moisture_profile(0.45, 0.10),
+                .with_moisture_profile(0.45, 0.10)
+                .with_permeability(0.45),
         );
         debug_assert_eq!(id, presets::TOPSOIL);
         let id = reg.register(
             MaterialProperties::new("sand", 0.15, 0.05, 34.0, 1600.0)
-                .with_moisture_profile(0.40, 0.25),
+                .with_moisture_profile(0.40, 0.25)
+                .with_permeability(0.85),
         );
         debug_assert_eq!(id, presets::SAND);
         let id = reg.register(
             MaterialProperties::new("clay", 0.45, 0.55, 62.0, 1850.0)
-                .with_moisture_profile(0.35, -0.25),
+                .with_moisture_profile(0.35, -0.25)
+                .with_permeability(0.08),
         );
         debug_assert_eq!(id, presets::CLAY);
         let id = reg.register(
             MaterialProperties::new("limestone", 0.75, 0.85, 85.0, 2400.0)
-                .with_moisture_profile(0.12, -0.05),
+                .with_moisture_profile(0.12, -0.05)
+                .with_permeability(0.15),
         );
         debug_assert_eq!(id, presets::LIMESTONE);
         let id = reg.register(
             MaterialProperties::new("granite", 0.95, 0.95, 89.0, 2650.0)
-                .with_moisture_profile(0.02, 0.0),
+                .with_moisture_profile(0.02, 0.0)
+                .with_permeability(0.02),
         );
         debug_assert_eq!(id, presets::GRANITE);
         let id = reg.register(
             MaterialProperties::new("bedrock", f32::INFINITY, 1.0, 90.0, 3000.0)
-                .with_moisture_profile(0.0, 0.0),
+                .with_moisture_profile(0.0, 0.0)
+                .with_permeability(0.0),
         );
         debug_assert_eq!(id, presets::BEDROCK);
         reg

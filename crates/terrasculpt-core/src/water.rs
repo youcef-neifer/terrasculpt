@@ -36,6 +36,16 @@ pub struct WaterSimConfig {
     /// When `true`, water reaching the outer perimeter of the [`WaterField`] grid
     /// drains out freely; when `false`, perimeter edges behave as closed walls.
     pub open_boundaries: bool,
+    /// Vertical infiltration rate in m/s at `permeability = 1.0` (`0.0` disables).
+    pub infiltration_rate: f32,
+    /// Lateral Darcy aquifer diffusivity in m²/s at `permeability = 1.0` (`0.0` disables).
+    pub seepage_diffusivity: f32,
+    /// Spring exfiltration rate (1/s) when groundwater rises above terrain height (`0.0` disables).
+    pub spring_emergence_rate: f32,
+    /// Effective subsurface pore storage fraction in `(0.05, 1.0]` (default `0.35`).
+    pub aquifer_porosity: f32,
+    /// Capillary fringe height above the aquifer water table in world units (default `2.5`).
+    pub capillary_height: f32,
 }
 
 impl Default for WaterSimConfig {
@@ -47,6 +57,32 @@ impl Default for WaterSimConfig {
             damping: 0.98,
             evaporation_rate: 0.0,
             open_boundaries: false,
+            infiltration_rate: 0.0,
+            seepage_diffusivity: 0.0,
+            spring_emergence_rate: 0.0,
+            aquifer_porosity: 0.35,
+            capillary_height: 2.5,
+        }
+    }
+}
+
+impl WaterSimConfig {
+    /// Preset enabling coupled surface runoff, porous soil infiltration,
+    /// lateral Darcy aquifer seepage, and natural spring emergence.
+    #[must_use]
+    pub const fn hydrological() -> Self {
+        Self {
+            gravity: 9.81,
+            pipe_area: 1.0,
+            pipe_length: 0.0,
+            damping: 0.98,
+            evaporation_rate: 0.0,
+            open_boundaries: false,
+            infiltration_rate: 0.25,
+            seepage_diffusivity: 0.60,
+            spring_emergence_rate: 1.2,
+            aquifer_porosity: 0.35,
+            capillary_height: 2.5,
         }
     }
 }
@@ -64,9 +100,16 @@ pub struct WaterStepReport {
     pub evaporated_volume: f32,
     /// Water volume drained across open grid boundaries during this step.
     pub drained_volume: f32,
+    /// Surface water volume infiltrated into the subsurface aquifer during this step.
+    pub infiltrated_volume: f32,
+    /// Subsurface aquifer water volume emerged back onto the surface as springs.
+    pub emerged_volume: f32,
+    /// Total water volume stored in the subsurface aquifer (`sum(gw * porosity) * cell_area`).
+    pub aquifer_volume: f32,
 }
 
-/// Bounded 2D shallow-water virtual-pipe grid coupled to [`TerrainWorld`].
+/// Bounded 2D shallow-water virtual-pipe grid and coupled dynamic aquifer
+/// synchronized with [`TerrainWorld`].
 #[derive(Debug, Clone)]
 pub struct WaterField {
     origin_x: i32,
@@ -81,6 +124,14 @@ pub struct WaterField {
     velocity: Vec<[f32; 2]>,
     /// Cached terrain top elevation per cell from the latest step.
     terrain_height: Vec<f32>,
+    /// Cached top-stratum hydraulic permeability per cell in `[0.0, 1.0]`.
+    permeability: Vec<f32>,
+    /// Subsurface aquifer water-table elevation `y_gw(x, z)` in world units.
+    groundwater: Vec<f32>,
+    /// Reusable scratch buffer for conservative Darcy seepage deltas.
+    groundwater_scratch: Vec<f32>,
+    /// Cached capillary fringe height for [`MoistureField::sample`].
+    capillary_height: f32,
 }
 
 impl WaterField {
@@ -104,6 +155,10 @@ impl WaterField {
             flux: vec![[0.0; 4]; count],
             velocity: vec![[0.0; 2]; count],
             terrain_height: vec![0.0; count],
+            permeability: vec![0.2; count],
+            groundwater: vec![0.0; count],
+            groundwater_scratch: vec![0.0; count],
+            capillary_height: 2.5,
         }
     }
 
@@ -203,6 +258,46 @@ impl WaterField {
         let area = self.cell_size * self.cell_size;
         let sum: f32 = self.depth.iter().copied().sum();
         sum * area
+    }
+
+    /// Returns the subsurface aquifer water-table elevation at column `(cx, cz)`.
+    #[must_use]
+    pub fn aquifer_at(&self, cx: i32, cz: i32) -> f32 {
+        self.index_of(cx, cz)
+            .map_or(0.0, |idx| self.groundwater[idx])
+    }
+
+    /// Initializes the entire subsurface aquifer to a uniform elevation `water_level`.
+    pub fn set_aquifer_level(&mut self, water_level: f32) {
+        let level = if water_level.is_finite() {
+            water_level.max(0.0)
+        } else {
+            0.0
+        };
+        self.groundwater.fill(level);
+    }
+
+    /// Sets the subsurface aquifer water-table elevation at column `(cx, cz)`.
+    pub fn set_aquifer_at(&mut self, cx: i32, cz: i32, water_level: f32) {
+        if !water_level.is_finite() {
+            return;
+        }
+        if let Some(idx) = self.index_of(cx, cz) {
+            self.groundwater[idx] = water_level.max(0.0);
+        }
+    }
+
+    /// Returns total subsurface water volume stored in the aquifer for `porosity`.
+    #[must_use]
+    pub fn aquifer_volume(&self, porosity: f32) -> f32 {
+        let p = if porosity.is_finite() {
+            porosity.clamp(0.05, 1.0)
+        } else {
+            0.35
+        };
+        let area = self.cell_size * self.cell_size;
+        let sum: f32 = self.groundwater.iter().copied().sum();
+        sum * p * area
     }
 
     /// Adds `depth_m` of water to column `(cx, cz)` if in bounds and finite.
@@ -404,8 +499,6 @@ impl WaterField {
             0.0
         };
 
-        let mut total_vol = 0.0_f32;
-        let mut max_depth = 0.0_f32;
         let mut max_speed = 0.0_f32;
         let mut evaporated_vol = 0.0_f32;
         let mut drained_vol = 0.0_f32;
@@ -474,15 +567,36 @@ impl WaterField {
                 self.depth[idx] = d_new;
                 self.velocity[idx] = [vel_x, vel_z];
 
-                total_vol += d_new * cell_area;
-                if d_new > max_depth {
-                    max_depth = d_new;
-                }
                 let speed = (vel_x * vel_x + vel_z * vel_z).sqrt();
                 if speed > max_speed {
                     max_speed = speed;
                 }
             }
+        }
+
+        // 3. Subsurface infiltration, lateral Darcy seepage, and natural spring emergence.
+        let porosity = if config.aquifer_porosity.is_finite() {
+            config.aquifer_porosity.clamp(0.05, 1.0)
+        } else {
+            0.35
+        };
+        if config.capillary_height.is_finite() && config.capillary_height >= 0.0 {
+            self.capillary_height = config.capillary_height;
+        }
+        let (infiltrated_vol, emerged_vol) =
+            self.step_subsurface_hydrology(dt, config, porosity, cell_area);
+
+        // Recompute final surface + aquifer totals after subsurface exchange.
+        let mut total_vol = 0.0_f32;
+        let mut max_depth = 0.0_f32;
+        let mut gw_sum = 0.0_f32;
+        for idx in 0..self.depth.len() {
+            let d = self.depth[idx];
+            total_vol += d * cell_area;
+            if d > max_depth {
+                max_depth = d;
+            }
+            gw_sum += self.groundwater[idx];
         }
 
         WaterStepReport {
@@ -491,20 +605,138 @@ impl WaterField {
             max_speed,
             evaporated_volume: evaporated_vol,
             drained_volume: drained_vol,
+            infiltrated_volume: infiltrated_vol,
+            emerged_volume: emerged_vol,
+            aquifer_volume: gw_sum * porosity * cell_area,
         }
+    }
+
+    fn step_subsurface_hydrology(
+        &mut self,
+        dt: f32,
+        config: WaterSimConfig,
+        porosity: f32,
+        cell_area: f32,
+    ) -> (f32, f32) {
+        let infil_rate = if config.infiltration_rate.is_finite() {
+            config.infiltration_rate.max(0.0)
+        } else {
+            0.0
+        };
+        let seepage_diff = if config.seepage_diffusivity.is_finite() {
+            config.seepage_diffusivity.max(0.0)
+        } else {
+            0.0
+        };
+        let spring_rate = if config.spring_emergence_rate.is_finite() {
+            config.spring_emergence_rate.max(0.0)
+        } else {
+            0.0
+        };
+        if infil_rate == 0.0 && seepage_diff == 0.0 && spring_rate == 0.0 {
+            return (0.0, 0.0);
+        }
+
+        let mut infiltrated_vol = 0.0_f32;
+        let mut emerged_vol = 0.0_f32;
+
+        // 3a. Surface-to-aquifer porous infiltration.
+        if infil_rate > 0.0 {
+            for idx in 0..self.depth.len() {
+                let d_cur = self.depth[idx];
+                let head_room = self.terrain_height[idx] - self.groundwater[idx];
+                if d_cur <= 1e-7 || head_room <= 1e-5 {
+                    continue;
+                }
+                let perm = self.permeability[idx];
+                if perm <= 0.0 {
+                    continue;
+                }
+                let max_absorb = head_room * porosity;
+                let infil_d = (infil_rate * perm * dt).min(d_cur).min(max_absorb);
+                if infil_d > 0.0 {
+                    self.depth[idx] = (d_cur - infil_d).max(0.0);
+                    self.groundwater[idx] += infil_d / porosity;
+                    infiltrated_vol += infil_d * cell_area;
+                }
+            }
+        }
+
+        // 3b. Conservative lateral Darcy seepage along interior grid edges.
+        if seepage_diff > 0.0 {
+            self.groundwater_scratch.fill(0.0);
+            let width = self.width;
+            let length = self.length;
+            let coeff = seepage_diff * dt / cell_area;
+
+            for lz in 0..length {
+                for lx in 0..width {
+                    let idx = lz * width + lx;
+                    // +X edge
+                    if lx + 1 < width {
+                        let nb = idx + 1;
+                        let k_eff = f32::midpoint(self.permeability[idx], self.permeability[nb]);
+                        let alpha = (coeff * k_eff).min(0.20);
+                        let transfer = alpha * (self.groundwater[idx] - self.groundwater[nb]);
+                        self.groundwater_scratch[idx] -= transfer;
+                        self.groundwater_scratch[nb] += transfer;
+                    }
+                    // +Z edge
+                    if lz + 1 < length {
+                        let nb = idx + width;
+                        let k_eff = f32::midpoint(self.permeability[idx], self.permeability[nb]);
+                        let alpha = (coeff * k_eff).min(0.20);
+                        let transfer = alpha * (self.groundwater[idx] - self.groundwater[nb]);
+                        self.groundwater_scratch[idx] -= transfer;
+                        self.groundwater_scratch[nb] += transfer;
+                    }
+                }
+            }
+
+            for (gw, &delta) in self
+                .groundwater
+                .iter_mut()
+                .zip(self.groundwater_scratch.iter())
+            {
+                *gw = (*gw + delta).max(0.0);
+            }
+        }
+
+        // 3c. Natural spring emergence where groundwater rises above carved terrain.
+        if spring_rate > 0.0 {
+            let emerge_frac = (1.0 - (-spring_rate * dt).exp()).clamp(0.0, 1.0);
+            for idx in 0..self.depth.len() {
+                let excess = self.groundwater[idx] - self.terrain_height[idx];
+                if excess > 1e-5 {
+                    let emerge_h = excess * emerge_frac;
+                    let surface_d = emerge_h * porosity;
+                    self.groundwater[idx] = (self.groundwater[idx] - emerge_h).max(0.0);
+                    self.depth[idx] += surface_d;
+                    emerged_vol += surface_d * cell_area;
+                }
+            }
+        }
+
+        (infiltrated_vol, emerged_vol)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn sync_terrain_heights(&mut self, world: &TerrainWorld) {
+        let mats = world.materials();
         for lz in 0..self.length {
             let cz = self.origin_z + lz as i32;
             for lx in 0..self.width {
                 let cx = self.origin_x + lx as i32;
-                let h = world
-                    .column(cx, cz)
-                    .and_then(|c| c.intervals().last())
-                    .map_or(0.0, |iv| iv.y_max);
-                self.terrain_height[lz * self.width + lx] = h;
+                let idx = lz * self.width + lx;
+                if let Some(top_iv) = world.column(cx, cz).and_then(|c| c.intervals().last()) {
+                    self.terrain_height[idx] = top_iv.y_max;
+                    self.permeability[idx] = mats
+                        .get(top_iv.material)
+                        .map_or(0.2, |props| props.permeability);
+                } else {
+                    self.terrain_height[idx] = 0.0;
+                    self.permeability[idx] = 0.0;
+                }
             }
         }
     }
@@ -537,20 +769,38 @@ impl MoistureField for WaterField {
         let Some(idx) = self.index_of(cx, cz) else {
             return 0.0;
         };
+
+        // 1. Surface water wetness (saturating down ~2 * cell_size beneath the bed).
         let d = self.depth[idx];
-        if d <= 1e-4 {
-            return 0.0;
-        }
-        // Surface water saturates the ground down to ~2 * cell_size beneath the bed.
-        let bed_y = self.terrain_height[idx];
-        let depth_factor = (d / 0.15).clamp(0.0, 1.0);
-        if y >= bed_y {
-            depth_factor
+        let surface_m = if d > 1e-4 {
+            let bed_y = self.terrain_height[idx];
+            let depth_factor = (d / 0.15).clamp(0.0, 1.0);
+            if y >= bed_y {
+                depth_factor
+            } else {
+                let below = bed_y - y;
+                let reach = (2.0 * self.cell_size).max(1.0);
+                depth_factor * (1.0 - below / reach).clamp(0.0, 1.0)
+            }
         } else {
-            let below = bed_y - y;
-            let reach = (2.0 * self.cell_size).max(1.0);
-            depth_factor * (1.0 - below / reach).clamp(0.0, 1.0)
-        }
+            0.0
+        };
+
+        // 2. Subsurface aquifer saturation + capillary fringe above groundwater table.
+        let gw = self.groundwater[idx];
+        let aquifer_m = if gw > 1e-4 {
+            if y <= gw {
+                1.0
+            } else if self.capillary_height > 1e-4 {
+                (1.0 - (y - gw) / self.capillary_height).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        surface_m.max(aquifer_m)
     }
 }
 
@@ -697,5 +947,124 @@ mod tests {
         assert!(water.sample(5.5, 6.0, 5.5) > 0.8);
         assert!(water.sample(5.5, 5.0, 5.5) > 0.3);
         assert!(water.sample(12.5, 6.0, 12.5) < 1e-4);
+    }
+
+    #[test]
+    fn sand_infiltrates_faster_than_clay_and_conserves_total_hydrological_mass() {
+        let mut world = TerrainWorld::new(1.0, crate::MaterialRegistry::with_earth_presets());
+        for z in 0..16 {
+            for x in 0..16 {
+                let mat = if x < 8 { presets::SAND } else { presets::CLAY };
+                world.column_mut(x, z).insert_material(0.0, 10.0, mat);
+            }
+        }
+        let mut water = WaterField::from_world_chunks(&world);
+        water.add_rain(&world, 1.0);
+        let initial_total = water.total_volume();
+
+        let cfg = WaterSimConfig {
+            infiltration_rate: 0.4,
+            seepage_diffusivity: 0.0,
+            spring_emergence_rate: 0.0,
+            ..WaterSimConfig::hydrological()
+        };
+        let mut report = WaterStepReport::default();
+        for _ in 0..10 {
+            report = water.step(&world, 0.1, cfg);
+        }
+
+        // Sand side absorbs far more into the aquifer than low-permeability clay.
+        assert!(
+            water.aquifer_at(3, 8) > water.aquifer_at(12, 8) * 3.0,
+            "expected sand aquifer {} >> clay aquifer {}",
+            water.aquifer_at(3, 8),
+            water.aquifer_at(12, 8)
+        );
+        // Combined surface + subsurface aquifer water volume is conserved.
+        assert!(
+            (report.total_volume + report.aquifer_volume - initial_total).abs() < 1e-2,
+            "mass drift: surface={} + aquifer={} vs initial={}",
+            report.total_volume,
+            report.aquifer_volume,
+            initial_total
+        );
+    }
+
+    #[test]
+    fn darcy_seepage_levels_aquifer_head_while_conserving_volume() {
+        let mut world = TerrainWorld::new(1.0, crate::MaterialRegistry::with_earth_presets());
+        for z in 0..16 {
+            for x in 0..16 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 12.0, presets::SAND);
+            }
+        }
+        let mut water = WaterField::from_world_chunks(&world);
+        // High groundwater mound on the left half, dry on the right half.
+        for z in 0..16 {
+            for x in 0..8 {
+                water.set_aquifer_at(x, z, 8.0);
+            }
+        }
+        let cfg = WaterSimConfig::hydrological();
+        let initial_aq = water.aquifer_volume(cfg.aquifer_porosity);
+
+        let mut report = WaterStepReport::default();
+        for _ in 0..80 {
+            report = water.step(&world, 0.1, cfg);
+        }
+
+        // Groundwater must have seeped laterally across the step while conserving volume.
+        assert!(water.aquifer_at(10, 8) > 1.0);
+        assert!(water.aquifer_at(6, 8) < 7.0);
+        assert!((report.aquifer_volume - initial_aq).abs() < 1e-2);
+    }
+
+    #[test]
+    fn digging_below_aquifer_triggers_natural_spring_emergence() {
+        let mut world = make_flat_world(16, 1.0, 10.0);
+        let mut water = WaterField::from_world_chunks(&world);
+        water.set_aquifer_level(8.0);
+
+        // Carve a quarry pit in the center down to y = 5.0 (below the y = 8.0 aquifer).
+        for z in 6..10 {
+            for x in 6..10 {
+                let _ = world.column_mut(x, z).carve_range(5.0, 10.5);
+            }
+        }
+
+        let cfg = WaterSimConfig::hydrological();
+        let mut total_emerged = 0.0_f32;
+        for _ in 0..25 {
+            let r = water.step(&world, 0.1, cfg);
+            total_emerged += r.emerged_volume;
+        }
+
+        assert!(
+            total_emerged > 1.0,
+            "expected spring emergence into dug pit"
+        );
+        assert!(
+            water.depth_at(8, 8) > 0.2,
+            "expected pooled spring water in pit, got {}",
+            water.depth_at(8, 8)
+        );
+    }
+
+    #[test]
+    fn moisture_field_reflects_subsurface_aquifer_and_capillary_fringe() {
+        let world = make_flat_world(16, 1.0, 12.0);
+        let mut water = WaterField::from_world_chunks(&world);
+        water.set_aquifer_level(6.0);
+        let _ = water.step(&world, 0.01, WaterSimConfig::hydrological());
+
+        // Below water table (y = 4.0) is fully saturated (1.0).
+        assert!((water.sample(8.5, 4.0, 8.5) - 1.0).abs() < 1e-5);
+        // Inside capillary fringe (y = 7.25, halfway through 2.5 m fringe) is ~0.5.
+        let fringe = water.sample(8.5, 7.25, 8.5);
+        assert!(fringe > 0.4 && fringe < 0.6, "unexpected fringe={fringe}");
+        // Well above capillary fringe (y = 11.0) is dry (0.0).
+        assert!(water.sample(8.5, 11.0, 8.5) < 1e-4);
     }
 }
