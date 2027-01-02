@@ -89,11 +89,22 @@ Inspired by multiscale earthmoving models, physical relaxation runs **only in th
 - **Non-uniform material blending:** Deterministic 2D value noise and multi-octave fBm (`math::value_noise_2d`, `math::fbm_2d`) modulate per-corner secondary material weights so transitions between adjacent strata follow organic, irregular boundaries without per-column sawtooth artifacts.
 - **Spatial queries:** `sample_material(x, y, z)`, `is_solid(x, y, z)`, `surface_height(x, z)`, `aabb_intersects_solid(min, max)`, and `raycast(origin, dir, max_dist)` for interactive brush targeting and collision integration.
 
+### 3.6 Pluggable Physics Formula Architecture
+To satisfy both **real-time game workloads** (fast, tunable, predictable) and **physically rigorous Earth-science / geotechnical simulations** (SI-calibrated continuum and hydrological laws) without forcing one model on everyone, physical laws in `terrasculpt-core` follow a **trait-based formula injection** pattern (extending the existing `MoistureField` and `MechanicsHook` design):
+- **Default fast models:** Ship zero-overhead built-in implementations for interactive sculpting, slumping, overhang collapse, lightweight multi-layer free-surface/subsurface hydrology, and hydraulic/droplet erosion.
+- **Custom & SI formula plugins:** Callers can inject custom implementations of domain traits—such as slope stability (angle-of-repose vs. Mohr–Coulomb with overburden stress and pore-water pressure), overhang stability (span heuristic vs. roof-thickness/tensile beam), erosion transport (heuristic capacity vs. Stream Power / Shields critical shear stress), and hydraulic flow/resistance (replacing the legacy 2D virtual-pipe shallow-water approximation with a fast, lightweight, momentum- and bed-friction-aware multi-layer hydrological model supporting Manning's $n$ and multi-stratum aquitards)—directly into the same `TerrainWorld` and `WaterField` simulation loop.
+
+### 3.7 Persistence & Chunk-Delta Undo/Redo
+Persistence and edit history are intentionally decoupled for speed and low memory overhead:
+- **Latest-State Persistence:** World serialization saves and restores the **latest world snapshot** (compact binary encoding of allocated chunks, `ColumnStack` intervals, and optional `WaterField` state) so games and long-running simulations can checkpoint cleanly.
+- **Modified-Chunk Undo/Redo:** The Undo/Redo history stack never clones the entire world. Instead, each edit transaction snapshots **only the chunks modified** by that operation (pre-edit and post-edit chunk deltas), allowing instant backward/forward history traversal with minimal memory footprint.
+- **Dirty-Region AABBs:** Sculpting, mechanics, and erosion passes report modified world-space `Aabb` bounds alongside dirty chunk coordinates so host engines can incrementally refresh collision meshes, NavMesh tiles, and foliage placement.
+
 ---
 
 ## 4. Workspace Layout & Language Strategy
 
-TerraSculpt is implemented once in **Rust** for memory safety, data-race-free parallel chunk processing, and clean cross-compilation (including WebAssembly), and exposed to C/C++ and game engines via a thin FFI crate (`TsMeshingConfig`, `TsWaterTableConfig`, `TsVertex` material blend weights, `terrasculpt_world_extract_chunk_mesh_with_config`, and `terrasculpt_world_step_mechanics_dirty_with_water_table`):
+TerraSculpt is implemented once in **Rust** for memory safety, data-race-free parallel chunk processing, and clean cross-compilation (including WebAssembly), and exposed to C/C++, browsers, and automated visual-inspection tooling via thin workspace crates:
 
 ```text
 terrasculpt/
@@ -101,16 +112,20 @@ terrasculpt/
 ├── docs/
 │   └── ARCHITECTURE.md
 ├── include/
-│   ├── terrasculpt.h       # Stable C ABI header
-│   └── terrasculpt.hpp     # Header-only C++17 RAII wrapper
+│   ├── terrasculpt.h           # Stable C ABI header
+│   └── terrasculpt.hpp         # Header-only C++17 RAII wrapper
 ├── examples/
 │   └── cpp/
-│       └── smoke_test.cpp  # End-to-end C++17 integration smoke test
+│       └── smoke_test.cpp      # End-to-end C++17 integration smoke test
 └── crates/
-    ├── terrasculpt-core/   # Pure Rust core library (no GPU/renderer deps)
+    ├── terrasculpt-core/       # Pure Rust core library (no GPU/renderer deps)
     │   └── examples/
-    │       └── showcase.rs # Generates 64x64 @ 0.5m .obj/.mtl + procedural triplanar WebGL viewer
-    └── terrasculpt-ffi/    # C ABI cdylib/staticlib crate
+    │       ├── showcase.rs     # 64x64 @ 0.5m .obj/.mtl + WebGL viewer
+    │       ├── render_png.rs   # Headless CPU PNG renderer & contact sheets
+    │       └── bench_suite.rs  # Reproducible CPU & memory benchmarks
+    ├── terrasculpt-ffi/        # C ABI cdylib/staticlib crate
+    ├── terrasculpt-wasm/       # Zero-dependency WebAssembly bridge & playground
+    └── terrasculpt-mcp/        # Zero-dependency MCP stdio server for visual inspection
 ```
 
 ---
