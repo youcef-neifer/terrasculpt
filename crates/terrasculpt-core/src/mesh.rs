@@ -163,7 +163,8 @@ impl MeshSink for MeshBuffer {
 }
 
 /// Surface extraction style controlling whether columns render as crisp
-/// stepped strata or smoothly stitched organic slopes.
+/// stepped strata, smoothly stitched 2.5D slopes, or true 3D Surface Nets
+/// isosurfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MeshExtractionMode {
     /// Crisp stepped column faces (exact per-column vertical bounds).
@@ -171,6 +172,9 @@ pub enum MeshExtractionMode {
     Stepped,
     /// Continuous sloped surfaces with shared corner elevations and smooth normals.
     Smooth,
+    /// On-the-fly 3D Surface Nets isosurface extracted directly from 2.5D interval
+    /// stacks with sub-cell zero-crossings and analytical `∇SDF` normals.
+    SurfaceNets,
 }
 
 /// Maximum supported power-of-two chunk mesh LOD level (`2^4 = 16 = CHUNK_SIZE`).
@@ -179,7 +183,7 @@ pub const MAX_MESH_LOD: u8 = 4;
 /// Configuration parameters for chunk surface mesh extraction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshingConfig {
-    /// Surface extraction style (`Stepped` or `Smooth`).
+    /// Surface extraction style (`Stepped`, `Smooth`, or `SurfaceNets`).
     pub mode: MeshExtractionMode,
     /// Maximum vertical elevation jump (in world units) across neighboring
     /// columns that will be stitched smoothly rather than forming a sheer cliff.
@@ -196,7 +200,7 @@ pub struct MeshingConfig {
     /// `0.25` turns 90-degree diagonal staircases into straight 45-degree walls.
     pub wall_smoothing: f32,
     /// Number of watertight volume-preserving Taubin surface fairing iterations
-    /// applied to extracted smooth chunk meshes (`0` disables fairing).
+    /// applied to extracted smooth or Surface Nets chunk meshes (`0` disables fairing).
     pub surface_smoothing: u8,
 }
 
@@ -229,6 +233,19 @@ impl MeshingConfig {
             lod: 0,
             border_skirt_depth: 0.0,
             wall_smoothing: 0.25,
+            surface_smoothing: 0,
+        }
+    }
+
+    /// Preset configuration for on-the-fly 3D Surface Nets isosurface extraction.
+    #[must_use]
+    pub const fn surface_nets() -> Self {
+        Self {
+            mode: MeshExtractionMode::SurfaceNets,
+            stitch_threshold: 2.5,
+            lod: 0,
+            border_skirt_depth: 0.0,
+            wall_smoothing: 0.0,
             surface_smoothing: 0,
         }
     }
@@ -304,7 +321,7 @@ pub fn extract_chunk_mesh_buffer_with_config(
 ) -> MeshBuffer {
     let mut buffer = MeshBuffer::new();
     extract_chunk_mesh_with_config(world, coord, config, &mut buffer);
-    if config.surface_smoothing > 0 && config.mode == MeshExtractionMode::Smooth {
+    if config.surface_smoothing > 0 && config.mode != MeshExtractionMode::Stepped {
         let cell = world.cell_size();
         let chunk_span = CHUNK_SIZE as f32 * cell;
         let x0 = coord.x as f32 * chunk_span;
@@ -490,7 +507,8 @@ pub fn extract_chunk_mesh<S: MeshSink + ?Sized>(
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
 )]
 pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
     world: &TerrainWorld,
@@ -498,6 +516,19 @@ pub fn extract_chunk_mesh_with_config<S: MeshSink + ?Sized>(
     config: MeshingConfig,
     sink: &mut S,
 ) {
+    if config.mode == MeshExtractionMode::SurfaceNets {
+        let mut scratch = crate::sdf::ChunkSdfGrid::new();
+        crate::surface_nets::extract_chunk_surface_nets_with_scratch(
+            world,
+            coord,
+            config.lod,
+            crate::sdf::SdfConfig::default(),
+            &mut scratch,
+            sink,
+        );
+        return;
+    }
+
     let Some(chunk) = world.chunk(coord) else {
         return;
     };
@@ -772,6 +803,7 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
             }
             Some(hs)
         }
+        MeshExtractionMode::SurfaceNets => None,
     }
 }
 
