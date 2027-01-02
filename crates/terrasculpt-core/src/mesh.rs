@@ -65,6 +65,23 @@ pub trait MeshSink {
         let _ = (blend_materials, blend_weights);
         self.push_smooth_quad(positions, normals, material);
     }
+
+    /// Receives a single shared vertex and returns its sink-local vertex index.
+    ///
+    /// Sinks that return `Some(index)` allow extractors such as Surface Nets to
+    /// emit indexed shared-vertex meshes via [`Self::push_triangle`] instead of
+    /// duplicating 4 vertices per quad. Returns `None` by default so existing
+    /// quad-only sinks remain fully compatible.
+    fn push_vertex(&mut self, vertex: MeshVertex) -> Option<u32> {
+        let _ = vertex;
+        None
+    }
+
+    /// Receives a single counter-clockwise outward-facing triangle referencing
+    /// indices previously returned by [`Self::push_vertex`].
+    fn push_triangle(&mut self, indices: [u32; 3]) {
+        let _ = indices;
+    }
 }
 
 /// Default CPU-side indexed triangle mesh buffer implementing [`MeshSink`].
@@ -159,6 +176,21 @@ impl MeshSink for MeshBuffer {
                 base + 3,
             ]);
         }
+    }
+
+    fn push_vertex(&mut self, mut vertex: MeshVertex) -> Option<u32> {
+        let idx = u32::try_from(self.vertices.len()).ok()?;
+        vertex.blend_weight = if vertex.blend_weight.is_finite() {
+            vertex.blend_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.vertices.push(vertex);
+        Some(idx)
+    }
+
+    fn push_triangle(&mut self, indices: [u32; 3]) {
+        self.indices.extend_from_slice(&indices);
     }
 }
 

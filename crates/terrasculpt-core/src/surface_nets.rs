@@ -17,7 +17,7 @@
 //!    which automatically selects the curvature-aligned diagonal.
 
 use crate::material::{MaterialId, presets};
-use crate::mesh::MeshSink;
+use crate::mesh::{MeshSink, MeshVertex};
 use crate::sdf::{ChunkSdfGrid, SdfConfig, sample_sdf_material};
 use crate::world::{ChunkCoord, TerrainWorld};
 
@@ -198,6 +198,9 @@ pub fn extract_chunk_surface_nets_with_scratch<S: MeshSink + ?Sized>(
         cell_to_vert[(cz * cx_count + cx) * cy_count + cy]
     };
 
+    let mut emitted = vec![NO_VERTEX; verts.len()];
+    let mut indexed_supported: Option<bool> = None;
+
     // Pass 2a: X-aligned sign-changing edges (x, y, z) -> (x + 1, y, z).
     let z_end_x = end_xz + usize::from(!has_pos_z);
     for z in pad..z_end_x {
@@ -212,7 +215,14 @@ pub fn extract_chunk_surface_nets_with_scratch<S: MeshSink + ?Sized>(
                         lookup(x, y, z),
                         lookup(x, y - 1, z),
                     ];
-                    emit_sn_quad(ids, d0 >= 0.0, &verts, sink);
+                    emit_sn_quad(
+                        ids,
+                        d0 >= 0.0,
+                        &verts,
+                        &mut emitted,
+                        &mut indexed_supported,
+                        sink,
+                    );
                 }
             }
         }
@@ -236,7 +246,14 @@ pub fn extract_chunk_surface_nets_with_scratch<S: MeshSink + ?Sized>(
                         lookup(x, y, z),
                         lookup(x, y, z - 1),
                     ];
-                    emit_sn_quad(ids, d0 >= 0.0, &verts, sink);
+                    emit_sn_quad(
+                        ids,
+                        d0 >= 0.0,
+                        &verts,
+                        &mut emitted,
+                        &mut indexed_supported,
+                        sink,
+                    );
                 }
             }
         }
@@ -256,7 +273,14 @@ pub fn extract_chunk_surface_nets_with_scratch<S: MeshSink + ?Sized>(
                         lookup(x, y, z),
                         lookup(x - 1, y, z),
                     ];
-                    emit_sn_quad(ids, d0 >= 0.0, &verts, sink);
+                    emit_sn_quad(
+                        ids,
+                        d0 >= 0.0,
+                        &verts,
+                        &mut emitted,
+                        &mut indexed_supported,
+                        sink,
+                    );
                 }
             }
         }
@@ -295,7 +319,14 @@ fn trilinear_cell_gradient(
 }
 
 #[inline]
-fn emit_sn_quad<S: MeshSink + ?Sized>(ids: [u32; 4], flip: bool, verts: &[SnVertex], sink: &mut S) {
+fn emit_sn_quad<S: MeshSink + ?Sized>(
+    ids: [u32; 4],
+    flip: bool,
+    verts: &[SnVertex],
+    emitted: &mut [u32],
+    indexed_supported: &mut Option<bool>,
+    sink: &mut S,
+) {
     if ids[0] == NO_VERTEX || ids[1] == NO_VERTEX || ids[2] == NO_VERTEX || ids[3] == NO_VERTEX {
         return;
     }
@@ -310,6 +341,49 @@ fn emit_sn_quad<S: MeshSink + ?Sized>(ids: [u32; 4], flip: bool, verts: &[SnVert
         verts[ordered[2] as usize],
         verts[ordered[3] as usize],
     ];
+
+    if *indexed_supported != Some(false) {
+        let mut sink_ids = [NO_VERTEX; 4];
+        let mut all_ok = true;
+        for i in 0..4 {
+            let local_id = ordered[i] as usize;
+            let existing = emitted[local_id];
+            if existing == NO_VERTEX {
+                let sv = v[i];
+                let mv = MeshVertex {
+                    position: sv.position,
+                    normal: sv.normal,
+                    material: sv.material,
+                    blend_material: sv.blend_material,
+                    blend_weight: sv.blend_weight,
+                };
+                if let Some(sink_idx) = sink.push_vertex(mv) {
+                    emitted[local_id] = sink_idx;
+                    sink_ids[i] = sink_idx;
+                    *indexed_supported = Some(true);
+                } else {
+                    *indexed_supported = Some(false);
+                    all_ok = false;
+                    break;
+                }
+            } else {
+                sink_ids[i] = existing;
+            }
+        }
+        if all_ok {
+            let d02 = (v[0].position[1] - v[2].position[1]).abs();
+            let d13 = (v[1].position[1] - v[3].position[1]).abs();
+            if d02 <= d13 + 1e-5 {
+                sink.push_triangle([sink_ids[0], sink_ids[1], sink_ids[2]]);
+                sink.push_triangle([sink_ids[0], sink_ids[2], sink_ids[3]]);
+            } else {
+                sink.push_triangle([sink_ids[0], sink_ids[1], sink_ids[3]]);
+                sink.push_triangle([sink_ids[1], sink_ids[2], sink_ids[3]]);
+            }
+            return;
+        }
+    }
+
     let positions = [v[0].position, v[1].position, v[2].position, v[3].position];
     let normals = [v[0].normal, v[1].normal, v[2].normal, v[3].normal];
 
@@ -689,5 +763,65 @@ mod tests {
         let has_clay = mesh.vertices.iter().any(|v| v.material == presets::CLAY);
         let has_topsoil = mesh.vertices.iter().any(|v| v.material == presets::TOPSOIL);
         assert!(has_granite && has_clay && has_topsoil);
+    }
+
+    #[test]
+    fn surface_nets_shares_indexed_vertices_with_zero_orphans() {
+        let world = make_flat_world(16, 0.5, 8.0);
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::surface_nets(),
+        );
+        let tri_count = mesh.triangle_count();
+        assert!(tri_count > 100);
+        // Unshared quads emit 2.0 vertices per triangle; shared dual vertices emit ~0.5.
+        assert!(
+            mesh.vertices.len() * 100 < tri_count * 65,
+            "expected shared-vertex ratio < 0.65 verts/tri, got {} verts for {} tris",
+            mesh.vertices.len(),
+            tri_count
+        );
+
+        let mut referenced = vec![false; mesh.vertices.len()];
+        for &idx in &mesh.indices {
+            referenced[idx as usize] = true;
+        }
+        assert!(
+            referenced.iter().all(|&used| used),
+            "expected zero orphan vertices in indexed Surface Nets output"
+        );
+    }
+
+    #[test]
+    fn surface_nets_falls_back_to_quad_sink_when_push_vertex_unimplemented() {
+        struct QuadCounter(usize);
+        impl MeshSink for QuadCounter {
+            fn push_quad(
+                &mut self,
+                _positions: [[f32; 3]; 4],
+                _normal: [f32; 3],
+                _material: MaterialId,
+            ) {
+                self.0 += 1;
+            }
+        }
+
+        let world = make_flat_world(16, 0.5, 6.0);
+        let mut scratch = ChunkSdfGrid::new();
+        let mut counter = QuadCounter(0);
+        extract_chunk_surface_nets_with_scratch(
+            &world,
+            ChunkCoord::new(0, 0),
+            0,
+            SdfConfig::default(),
+            &mut scratch,
+            &mut counter,
+        );
+        assert!(
+            counter.0 > 100,
+            "expected quad-only MeshSink fallback to receive quads, got {}",
+            counter.0
+        );
     }
 }
