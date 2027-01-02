@@ -528,6 +528,166 @@ struct ShadeVert {
     clip: [f32; 4],
 }
 
+const SHADOW_RES: usize = 768;
+
+struct ShadowMap {
+    size: usize,
+    light_mvp: [f32; 16],
+    depth: Vec<f32>,
+}
+
+impl ShadowMap {
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn build(mesh: &MeshBuffer, sun: [f32; 3], preset: CameraPreset) -> Self {
+        let size = SHADOW_RES;
+        let center = [16.0_f32, 13.0, 16.0];
+        let light_eye = [
+            center[0] + sun[0] * 42.0,
+            center[1] + sun[1] * 42.0,
+            center[2] + sun[2] * 42.0,
+        ];
+        let light_mvp = mul4(
+            ortho(-27.0, 27.0, -27.0, 27.0, 1.0, 95.0),
+            look_at(light_eye, center, [0.0, 1.0, 0.0]),
+        );
+        let mut depth = vec![1.0_f32; size * size];
+        let projected: Vec<([f32; 3], [f32; 4])> = mesh
+            .vertices
+            .iter()
+            .map(|v| (v.position, transform_point(light_mvp, v.position)))
+            .collect();
+
+        let sf = size as f32;
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let p = [
+                projected[tri[0] as usize].0,
+                projected[tri[1] as usize].0,
+                projected[tri[2] as usize].0,
+            ];
+            let c = [
+                projected[tri[0] as usize].1,
+                projected[tri[1] as usize].1,
+                projected[tri[2] as usize].1,
+            ];
+            let mut sx = [0.0_f32; 3];
+            let mut sy = [0.0_f32; 3];
+            let mut sz = [0.0_f32; 3];
+            for i in 0..3 {
+                sx[i] = (c[i][0] * 0.5 + 0.5) * sf;
+                sy[i] = (0.5 - c[i][1] * 0.5) * sf;
+                sz[i] = c[i][2] * 0.5 + 0.5;
+            }
+            let area = edge_fn(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
+            if area.abs() < 1e-4 {
+                continue;
+            }
+            let inv_area = 1.0 / area;
+            let min_x = sx[0].min(sx[1]).min(sx[2]).floor().max(0.0) as usize;
+            let max_x = sx[0].max(sx[1]).max(sx[2]).ceil().min((size - 1) as f32) as usize;
+            let min_y = sy[0].min(sy[1]).min(sy[2]).floor().max(0.0) as usize;
+            let max_y = sy[0].max(sy[1]).max(sy[2]).ceil().min((size - 1) as f32) as usize;
+
+            for py in min_y..=max_y {
+                let fy = py as f32 + 0.5;
+                for px in min_x..=max_x {
+                    let fx = px as f32 + 0.5;
+                    let w0 = edge_fn(sx[1], sy[1], sx[2], sy[2], fx, fy) * inv_area;
+                    let w1 = edge_fn(sx[2], sy[2], sx[0], sy[0], fx, fy) * inv_area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                        continue;
+                    }
+                    let wx = p[0][0] * w0 + p[1][0] * w1 + p[2][0] * w2;
+                    let wz = p[0][2] * w0 + p[1][2] * w1 + p[2][2] * w2;
+                    if wx > preset.clip_x - 0.002 || wz > preset.clip_z - 0.002 {
+                        continue;
+                    }
+                    let z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
+                    let idx = py * size + px;
+                    if z >= 0.0 && z < depth[idx] {
+                        depth[idx] = z;
+                    }
+                }
+            }
+        }
+        Self {
+            size,
+            light_mvp,
+            depth,
+        }
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss
+    )]
+    fn sample_pcf(&self, pos: [f32; 3], norm: [f32; 3], sun: [f32; 3]) -> f32 {
+        let lp = transform_point(self.light_mvp, pos);
+        let u = lp[0] * 0.5 + 0.5;
+        let v = 0.5 - lp[1] * 0.5;
+        let z = lp[2] * 0.5 + 0.5;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) || !(0.0..=1.0).contains(&z) {
+            return 1.0;
+        }
+        let ndl = dot3(norm, sun).clamp(0.0, 1.0);
+        let bias = 0.0025 + 0.0075 * (1.0 - ndl);
+        let cx = (u * self.size as f32).floor() as i32;
+        let cy = (v * self.size as f32).floor() as i32;
+        let max_i = (self.size as i32) - 1;
+        let mut lit = 0.0_f32;
+        for dy in -1..=1 {
+            let sy = (cy + dy).clamp(0, max_i) as usize;
+            let row = sy * self.size;
+            for dx in -1..=1 {
+                let sx = (cx + dx).clamp(0, max_i) as usize;
+                if z - bias <= self.depth[row + sx] {
+                    lit += 1.0;
+                }
+            }
+        }
+        lit / 9.0
+    }
+}
+
+/// Evaluates an organic triplanar `fbm_2d` + subtle geological strata relief
+/// field for PBR normal perturbation (zero periodic corduroy artifacts).
+fn micro_height_field(p: [f32; 3], norm: [f32; 3]) -> f32 {
+    let wx = norm[0].abs().powi(2);
+    let wy = norm[1].abs().powi(2);
+    let wz = norm[2].abs().powi(2);
+    let inv = 1.0 / (wx + wy + wz).max(1e-4);
+    let n_xy = terrasculpt_core::fbm_2d(p[0] * 1.4, p[1] * 1.4, 17, 3);
+    let n_yz = terrasculpt_core::fbm_2d(p[1] * 1.4, p[2] * 1.4, 31, 3);
+    let n_xz = terrasculpt_core::fbm_2d(p[0] * 1.4, p[2] * 1.4, 47, 3);
+    let tri = (n_yz * wx + n_xz * wy + n_xy * wz) * inv;
+    let steep = 1.0 - norm[1].abs();
+    let strata = (p[1] * 2.8 + tri * 1.4).sin() * 0.22 * steep;
+    tri * 0.75 + strata
+}
+
+/// Perturbs a smooth surface normal with finite-difference procedural PBR
+/// micro-relief gradient.
+fn perturb_micro_normal(pos: [f32; 3], norm: [f32; 3], strength: f32) -> [f32; 3] {
+    let eps = 0.08;
+    let h0 = micro_height_field(pos, norm);
+    let gx = (micro_height_field([pos[0] + eps, pos[1], pos[2]], norm) - h0) / eps;
+    let gy = (micro_height_field([pos[0], pos[1] + eps, pos[2]], norm) - h0) / eps;
+    let gz = (micro_height_field([pos[0], pos[1], pos[2] + eps], norm) - h0) / eps;
+    // Project gradient onto the tangent plane so normals stay well-behaved.
+    let g_dot_n = gx * norm[0] + gy * norm[1] + gz * norm[2];
+    normalize3([
+        norm[0] - (gx - g_dot_n * norm[0]) * strength,
+        norm[1] - (gy - g_dot_n * norm[1]) * strength,
+        norm[2] - (gz - g_dot_n * norm[2]) * strength,
+    ])
+}
+
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -545,6 +705,9 @@ fn render_scene(
 ) -> Vec<u8> {
     let mut color_buf = vec![[0.06_f32, 0.075, 0.10]; width * height];
     let mut depth_buf = vec![f32::INFINITY; width * height];
+
+    let sun = normalize3([0.55, 0.82, 0.42]);
+    let shadow_map = (mode != RenderMode::Normals).then(|| ShadowMap::build(mesh, sun, preset));
 
     let eye = [
         preset.target[0] + preset.dist * preset.pitch.cos() * preset.yaw.sin(),
@@ -590,6 +753,7 @@ fn render_scene(
             eye,
             false,
             mode,
+            shadow_map.as_ref(),
             &mut color_buf,
             &mut depth_buf,
         );
@@ -619,6 +783,7 @@ fn render_scene(
                 eye,
                 true,
                 mode,
+                shadow_map.as_ref(),
                 &mut color_buf,
                 &mut depth_buf,
             );
@@ -676,6 +841,7 @@ fn render_scene(
                             eye,
                             true,
                             mode,
+                            shadow_map.as_ref(),
                             &mut color_buf,
                             &mut depth_buf,
                         );
@@ -709,6 +875,7 @@ fn rasterize_triangle(
     eye: [f32; 3],
     is_water: bool,
     mode: RenderMode,
+    shadow_map: Option<&ShadowMap>,
     color_buf: &mut [[f32; 3]],
     depth_buf: &mut [f32],
 ) {
@@ -786,15 +953,32 @@ fn rasterize_triangle(
             }
 
             let view_dir = normalize3([eye[0] - pos[0], eye[1] - pos[1], eye[2] - pos[2]]);
+            let base_n = normalize3(interp3(
+                verts[0].norm,
+                verts[1].norm,
+                verts[2].norm,
+                b0,
+                b1,
+                b2,
+            ));
+
             if is_water {
-                let fresnel = (1.0 - view_dir[1].abs().clamp(0.0, 1.0)).powi(3);
-                let ripple = ((pos[0] * 1.4 + pos[2] * 1.1).sin() * 0.5 + 0.5) * 0.14;
+                let half_v = normalize3([
+                    sun[0] + view_dir[0],
+                    sun[1] + view_dir[1],
+                    sun[2] + view_dir[2],
+                ]);
+                let ndv = dot3(base_n, view_dir).abs().clamp(0.0, 1.0);
+                let fresnel = (1.0 - ndv).powi(3);
+                let ripple = ((pos[0] * 1.6 + pos[2] * 1.2).sin() * 0.5 + 0.5) * 0.12;
+                let spec = dot3(base_n, half_v).max(0.0).powf(48.0) * 0.65;
                 let w_col = [
-                    lerp(verts[0].col[0] * 0.82, 0.55, fresnel * 0.65 + ripple),
-                    lerp(verts[0].col[1] * 0.82, 0.85, fresnel * 0.65 + ripple),
-                    lerp(verts[0].col[2] * 0.82, 0.98, fresnel * 0.65 + ripple),
+                    (lerp(verts[0].col[0] * 0.80, 0.58, fresnel * 0.62 + ripple) + spec).min(1.0),
+                    (lerp(verts[0].col[1] * 0.82, 0.86, fresnel * 0.62 + ripple) + spec).min(1.0),
+                    (lerp(verts[0].col[2] * 0.86, 0.98, fresnel * 0.62 + ripple) + spec * 0.95)
+                        .min(1.0),
                 ];
-                let alpha = (0.42 + fresnel * 0.22).clamp(0.0, 0.85);
+                let alpha = (0.44 + fresnel * 0.24).clamp(0.0, 0.86);
                 let dst = color_buf[idx];
                 color_buf[idx] = [
                     lerp(dst[0], w_col[0], alpha),
@@ -804,22 +988,15 @@ fn rasterize_triangle(
                 continue;
             }
 
-            let n = normalize3(interp3(
-                verts[0].norm,
-                verts[1].norm,
-                verts[2].norm,
-                b0,
-                b1,
-                b2,
-            ));
+            let wall_factor = 1.0 - base_n[1].abs();
+            let n = perturb_micro_normal(pos, base_n, 0.025 + 0.045 * wall_factor);
             let base_col = interp3(verts[0].col, verts[1].col, verts[2].col, b0, b1, b2);
 
             // Strata banding & subtle damp waterline darkening.
-            let strata = (pos[1] * 2.4 + (pos[0] * 0.35 + pos[2] * 0.35).sin() * 0.7).sin() * 0.04;
-            let wall_factor = 1.0 - n[1].abs();
+            let strata = (pos[1] * 2.4 + (pos[0] * 0.35 + pos[2] * 0.35).sin() * 0.7).sin() * 0.045;
             let grain = strata * (0.45 + 0.55 * wall_factor);
             let damp = 1.0 - smoothstep(WATER_LEVEL - 0.5, WATER_LEVEL + 1.8, pos[1]);
-            let damp_mul = 1.0 - damp * 0.20;
+            let damp_mul = 1.0 - damp * 0.22;
 
             let albedo = [
                 (base_col[0] + grain).clamp(0.0, 1.0) * damp_mul,
@@ -827,26 +1004,38 @@ fn rasterize_triangle(
                 (base_col[2] + grain).clamp(0.0, 1.0) * damp_mul,
             ];
 
-            let diff = dot3(n, sun).max(0.0);
+            let shadow = shadow_map.map_or(1.0, |sm| sm.sample_pcf(pos, base_n, sun));
+            let diff = dot3(n, sun).max(0.0) * shadow;
+            let half_v = normalize3([
+                sun[0] + view_dir[0],
+                sun[1] + view_dir[1],
+                sun[2] + view_dir[2],
+            ]);
+            let shininess = lerp(14.0, 38.0, damp);
+            let spec_strength = lerp(0.05, 0.22, damp) * shadow;
+            let spec = dot3(n, half_v).max(0.0).powf(shininess) * spec_strength;
+
             let cave_fill = dot3(n, view_dir).abs() * 0.14;
-            let cavity_ao = 0.76 + 0.24 * smoothstep(5.5, 16.0, pos[1]);
+            let cavity_ao = 0.74 + 0.26 * smoothstep(5.5, 16.0, pos[1]);
             let sky_weight = n[1] * 0.5 + 0.5;
             let amb = [
-                lerp(0.24, 0.36, sky_weight) * cavity_ao,
-                lerp(0.25, 0.42, sky_weight) * cavity_ao,
+                lerp(0.24, 0.34, sky_weight) * cavity_ao,
+                lerp(0.25, 0.40, sky_weight) * cavity_ao,
                 lerp(0.30, 0.48, sky_weight) * cavity_ao,
             ];
-            let lit = diff * 0.80 + cave_fill;
 
             depth_buf[idx] = z;
             if mode == RenderMode::Normals {
                 color_buf[idx] = [n[0] * 0.5 + 0.5, n[1] * 0.5 + 0.5, n[2] * 0.5 + 0.5];
                 continue;
             }
+            let sun_r = diff * 0.88 + cave_fill;
+            let sun_g = diff * 0.85 + cave_fill;
+            let sun_b = diff * 0.78 + cave_fill;
             let mut final_col = [
-                albedo[0] * (amb[0] + lit),
-                albedo[1] * (amb[1] + lit),
-                albedo[2] * (amb[2] + lit),
+                (albedo[0] * (amb[0] + sun_r) + spec * 1.00).min(1.0),
+                (albedo[1] * (amb[1] + sun_g) + spec * 0.96).min(1.0),
+                (albedo[2] * (amb[2] + sun_b) + spec * 0.90).min(1.0),
             ];
             if mode == RenderMode::Wireframe && w0.min(w1).min(w2) < 0.045 {
                 final_col = [
@@ -919,6 +1108,30 @@ fn perspective(fov: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
         0.0,
         2.0 * far * near * nf,
         0.0,
+    ]
+}
+
+fn ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> [f32; 16] {
+    let rl = 1.0 / (right - left);
+    let tb = 1.0 / (top - bottom);
+    let fn_ = 1.0 / (far - near);
+    [
+        2.0 * rl,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        2.0 * tb,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -2.0 * fn_,
+        0.0,
+        -(right + left) * rl,
+        -(top + bottom) * tb,
+        -(far + near) * fn_,
+        1.0,
     ]
 }
 

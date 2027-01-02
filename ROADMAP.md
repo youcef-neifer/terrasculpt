@@ -53,6 +53,6 @@ Work is delivered iteratively through small, focused GitHub issues and pull requ
 
 ## Phase 4 — Visual Polish, Benchmarks & Engine Integration
 
-- [ ] **4.1 — Showcase Lighting & Surface Fidelity**: Directional shadow mapping, procedural PBR triplanar normal/roughness detail, water flow shading, and refreshed `README.md` renders.
+- [x] **4.1 — Showcase Lighting & Surface Fidelity**: Directional shadow mapping, procedural PBR triplanar normal/roughness detail, water flow shading, and refreshed `README.md` renders.
 - [ ] **4.2 — CPU & Memory Benchmark Suite (`criterion`)**: Reproducible benchmarks comparing TerraSculpt (2.5D + Surface Nets + Water/Erosion) against dense 3D voxel grids in RAM and ms/chunk.
 - [ ] **4.3 — C/C++17 FFI Parity & Examples**: Expose `SurfaceNets`, `WaterField`, and Hydraulic Erosion in `terrasculpt.h` / `terrasculpt.hpp` with end-to-end C++17 examples.
