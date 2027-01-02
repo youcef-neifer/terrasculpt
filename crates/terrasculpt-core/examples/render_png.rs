@@ -1,0 +1,721 @@
+//! Headless CPU PNG screenshot renderer for the `TerraSculpt` 3D showcase.
+//!
+//! Renders multi-angle 3D PNG screenshots directly on the CPU with zero browser
+//! or external crate dependencies:
+//!
+//! ```bash
+//! cargo run --release -p terrasculpt-core --example render_png -- \
+//!     --out-dir target/showcase/screenshots --width 960 --height 540
+//! ```
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+use terrasculpt_core::material::presets;
+use terrasculpt_core::{
+    CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialId,
+    MaterialRegistry, MeshBuffer, MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3,
+    WaterTableMoisture, extract_chunk_mesh_buffer_with_config, step_mechanics_with_moisture,
+};
+
+const WATER_LEVEL: f32 = 10.5;
+const WATER_MIN: f32 = 0.05;
+const WATER_MAX: f32 = 31.95;
+
+#[derive(Clone, Copy)]
+struct CameraPreset {
+    name: &'static str,
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    target: [f32; 3],
+    clip_x: f32,
+    clip_z: f32,
+}
+
+const PRESETS: &[CameraPreset] = &[
+    CameraPreset {
+        name: "overview",
+        yaw: 0.78,
+        pitch: 0.50,
+        dist: 56.0,
+        target: [16.0, 13.0, 16.0],
+        clip_x: 33.0,
+        clip_z: 33.0,
+    },
+    CameraPreset {
+        name: "cave_slice",
+        yaw: 0.35,
+        pitch: 0.26,
+        dist: 38.0,
+        target: [14.0, 12.0, 12.0],
+        clip_x: 33.0,
+        clip_z: 12.5,
+    },
+    CameraPreset {
+        name: "strata_quarry",
+        yaw: 2.35,
+        pitch: 0.62,
+        dist: 28.0,
+        target: [23.0, 11.0, 22.0],
+        clip_x: 33.0,
+        clip_z: 33.0,
+    },
+    CameraPreset {
+        name: "mountain_sand",
+        yaw: -0.75,
+        pitch: 0.48,
+        dist: 38.0,
+        target: [10.0, 14.0, 17.0],
+        clip_x: 33.0,
+        clip_z: 33.0,
+    },
+    CameraPreset {
+        name: "talus_collapse",
+        yaw: 2.45,
+        pitch: 0.48,
+        dist: 28.0,
+        target: [25.0, 13.0, 7.0],
+        clip_x: 33.0,
+        clip_z: 33.0,
+    },
+];
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut out_dir = PathBuf::from("target/showcase/screenshots");
+    let mut width: usize = 960;
+    let mut height: usize = 540;
+    let mut preset_filter: Option<String> = None;
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out-dir" => {
+                if let Some(val) = args.next() {
+                    out_dir = PathBuf::from(val);
+                }
+            }
+            "--width" => {
+                if let Some(val) = args.next() {
+                    width = val.parse()?;
+                }
+            }
+            "--height" => {
+                if let Some(val) = args.next() {
+                    height = val.parse()?;
+                }
+            }
+            "--preset" => {
+                if let Some(val) = args.next() {
+                    preset_filter = Some(val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fs::create_dir_all(&out_dir)?;
+    let world = build_showcase_world();
+    let mesh = extract_full_mesh(&world);
+
+    for preset in PRESETS {
+        if let Some(ref filter) = preset_filter
+            && filter != "all"
+            && filter != preset.name
+        {
+            continue;
+        }
+        let rgb = render_scene(&mesh, width, height, *preset);
+        let png = encode_png_rgb(width, height, &rgb);
+        let path = out_dir.join(format!("{}.png", preset.name));
+        fs::write(&path, &png)?;
+        println!(
+            "Rendered {} ({width}x{height}, {} bytes)",
+            path.display(),
+            png.len()
+        );
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn build_showcase_world() -> TerrainWorld {
+    let mut world = TerrainWorld::new(0.5, MaterialRegistry::with_earth_presets());
+    let cell = world.cell_size();
+    for z in 0..64_i32 {
+        for x in 0..64_i32 {
+            let wx = (x as f32 + 0.5) * cell;
+            let wz = (z as f32 + 0.5) * cell;
+            let wave = (wx * 0.22).sin() * 0.8 + (wz * 0.19).cos() * 0.8;
+            let col = world.column_mut(x, z);
+            col.insert_material(0.0, 2.0, presets::BEDROCK);
+            col.insert_material(2.0, 9.0 + wave * 0.4, presets::GRANITE);
+            col.insert_material(9.0 + wave * 0.4, 13.0 + wave * 0.6, presets::LIMESTONE);
+            col.insert_material(13.0 + wave * 0.6, 15.0 + wave * 0.8, presets::CLAY);
+            col.insert_material(15.0 + wave * 0.8, 16.8 + wave, presets::TOPSOIL);
+        }
+    }
+
+    let _ = world.apply_sculpt(&RaiseBrush {
+        center_x: 9.5,
+        center_z: 9.5,
+        radius: 8.5,
+        strength: 9.5,
+        material: presets::LIMESTONE,
+        falloff: Falloff::Smooth,
+    });
+    let _ = world.apply_sculpt(&RaiseBrush {
+        center_x: 9.5,
+        center_z: 9.5,
+        radius: 5.0,
+        strength: 4.5,
+        material: presets::GRANITE,
+        falloff: Falloff::Smooth,
+    });
+    let _ = world.apply_sculpt(&DigBrush {
+        center_x: 23.5,
+        center_z: 22.5,
+        radius: 6.5,
+        depth: 10.0,
+        falloff: Falloff::Smooth,
+        respect_hardness: true,
+    });
+    let _ = world.apply_sculpt(&DigBrush {
+        center_x: 23.5,
+        center_z: 22.5,
+        radius: 3.5,
+        depth: 14.0,
+        falloff: Falloff::Linear,
+        respect_hardness: true,
+    });
+    let _ = world.apply_sculpt(&CarveSphere {
+        center: Vec3::new(11.5, 9.5, 11.5),
+        radius: 4.2,
+        respect_hardness: true,
+    });
+    let _ = world.apply_sculpt(&CarveCapsule {
+        start: Vec3::new(19.5, 17.0, 12.5),
+        end: Vec3::new(11.5, 9.5, 11.5),
+        radius: 2.1,
+        respect_hardness: true,
+    });
+    let _ = world.apply_sculpt(&RaiseBrush {
+        center_x: 9.5,
+        center_z: 24.5,
+        radius: 4.5,
+        strength: 7.5,
+        material: presets::SAND,
+        falloff: Falloff::Linear,
+    });
+    let _ = world.apply_sculpt(&RaiseBrush {
+        center_x: 25.5,
+        center_z: 6.5,
+        radius: 3.8,
+        strength: 2.8,
+        material: presets::SAND,
+        falloff: Falloff::Smooth,
+    });
+    let _ = world.apply_sculpt(&CarveSphere {
+        center: Vec3::new(25.5, 11.2, 6.5),
+        radius: 4.2,
+        respect_hardness: false,
+    });
+
+    let water_table = WaterTableMoisture {
+        water_level: WATER_LEVEL,
+        capillary_height: 3.5,
+    };
+    let dirty = world.take_dirty_chunks();
+    let mut events = Vec::new();
+    let _ = step_mechanics_with_moisture(
+        &mut world,
+        &dirty,
+        SlumpConfig {
+            iterations: 12,
+            transfer_rate: 0.35,
+            min_transfer: 0.01,
+        },
+        CollapseConfig {
+            max_cohesion_span: 10,
+            ..CollapseConfig::default()
+        },
+        &water_table,
+        &mut events,
+    );
+    world
+}
+
+fn extract_full_mesh(world: &TerrainWorld) -> MeshBuffer {
+    let mut combined = MeshBuffer::new();
+    let mut coords: Vec<ChunkCoord> = world.chunks().map(|(c, _)| c).collect();
+    coords.sort_unstable();
+    let config = MeshingConfig::smooth();
+    for coord in coords {
+        let part = extract_chunk_mesh_buffer_with_config(world, coord, config);
+        let Ok(base) = u32::try_from(combined.vertices.len()) else {
+            break;
+        };
+        combined.vertices.extend_from_slice(&part.vertices);
+        combined
+            .indices
+            .extend(part.indices.iter().map(|&idx| base + idx));
+    }
+    combined
+}
+
+fn material_rgb(id: MaterialId) -> [f32; 3] {
+    match id {
+        presets::TOPSOIL => [0.34, 0.56, 0.25],
+        presets::SAND => [0.85, 0.76, 0.52],
+        presets::CLAY => [0.64, 0.36, 0.23],
+        presets::LIMESTONE => [0.76, 0.74, 0.68],
+        presets::GRANITE => [0.46, 0.48, 0.52],
+        presets::BEDROCK => [0.16, 0.17, 0.20],
+        _ => [0.62, 0.60, 0.58],
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ShadeVert {
+    pos: [f32; 3],
+    norm: [f32; 3],
+    col: [f32; 3],
+    clip: [f32; 4],
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn render_scene(mesh: &MeshBuffer, width: usize, height: usize, preset: CameraPreset) -> Vec<u8> {
+    let mut color_buf = vec![[0.06_f32, 0.075, 0.10]; width * height];
+    let mut depth_buf = vec![f32::INFINITY; width * height];
+
+    let eye = [
+        preset.target[0] + preset.dist * preset.pitch.cos() * preset.yaw.sin(),
+        preset.target[1] + preset.dist * preset.pitch.sin(),
+        preset.target[2] + preset.dist * preset.pitch.cos() * preset.yaw.cos(),
+    ];
+    let aspect = (width as f32) / (height.max(1) as f32);
+    let mvp = mul4(
+        perspective(45.0_f32.to_radians(), aspect, 0.5, 250.0),
+        look_at(eye, preset.target, [0.0, 1.0, 0.0]),
+    );
+
+    let projected: Vec<ShadeVert> = mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            let c0 = material_rgb(v.material);
+            let c1 = material_rgb(v.blend_material);
+            let t = v.blend_weight.clamp(0.0, 1.0);
+            let col = [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+            ];
+            ShadeVert {
+                pos: v.position,
+                norm: v.normal,
+                col,
+                clip: transform_point(mvp, v.position),
+            }
+        })
+        .collect();
+
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let v0 = projected[tri[0] as usize];
+        let v1 = projected[tri[1] as usize];
+        let v2 = projected[tri[2] as usize];
+        rasterize_triangle(
+            [v0, v1, v2],
+            width,
+            height,
+            preset,
+            eye,
+            false,
+            &mut color_buf,
+            &mut depth_buf,
+        );
+    }
+
+    // Composite translucent water-table plane at y = WATER_LEVEL.
+    let water_col = [0.18, 0.62, 0.85];
+    let w_corners = [
+        [WATER_MIN, WATER_LEVEL, WATER_MIN],
+        [WATER_MAX, WATER_LEVEL, WATER_MIN],
+        [WATER_MAX, WATER_LEVEL, WATER_MAX],
+        [WATER_MIN, WATER_LEVEL, WATER_MAX],
+    ];
+    let wv: [ShadeVert; 4] = w_corners.map(|p| ShadeVert {
+        pos: p,
+        norm: [0.0, 1.0, 0.0],
+        col: water_col,
+        clip: transform_point(mvp, p),
+    });
+    for tri in [[0, 1, 2], [0, 2, 3]] {
+        rasterize_triangle(
+            [wv[tri[0]], wv[tri[1]], wv[tri[2]]],
+            width,
+            height,
+            preset,
+            eye,
+            true,
+            &mut color_buf,
+            &mut depth_buf,
+        );
+    }
+
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for c in color_buf {
+        rgb.push(to_u8(c[0]));
+        rgb.push(to_u8(c[1]));
+        rgb.push(to_u8(c[2]));
+    }
+    rgb
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
+fn rasterize_triangle(
+    verts: [ShadeVert; 3],
+    width: usize,
+    height: usize,
+    preset: CameraPreset,
+    eye: [f32; 3],
+    is_water: bool,
+    color_buf: &mut [[f32; 3]],
+    depth_buf: &mut [f32],
+) {
+    if verts[0].clip[3] <= 0.1 || verts[1].clip[3] <= 0.1 || verts[2].clip[3] <= 0.1 {
+        return;
+    }
+
+    let inv_w = [
+        1.0 / verts[0].clip[3],
+        1.0 / verts[1].clip[3],
+        1.0 / verts[2].clip[3],
+    ];
+    let mut sx = [0.0_f32; 3];
+    let mut sy = [0.0_f32; 3];
+    let mut sz = [0.0_f32; 3];
+    for i in 0..3 {
+        let ndc_x = verts[i].clip[0] * inv_w[i];
+        let ndc_y = verts[i].clip[1] * inv_w[i];
+        let ndc_z = verts[i].clip[2] * inv_w[i];
+        sx[i] = (ndc_x * 0.5 + 0.5) * width as f32;
+        sy[i] = (0.5 - ndc_y * 0.5) * height as f32;
+        sz[i] = ndc_z * 0.5 + 0.5;
+    }
+
+    let area = edge_fn(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    let inv_area = 1.0 / area;
+
+    let min_x = sx[0].min(sx[1]).min(sx[2]).floor().max(0.0) as usize;
+    let max_x = sx[0]
+        .max(sx[1])
+        .max(sx[2])
+        .ceil()
+        .min((width.saturating_sub(1)) as f32) as usize;
+    let min_y = sy[0].min(sy[1]).min(sy[2]).floor().max(0.0) as usize;
+    let max_y = sy[0]
+        .max(sy[1])
+        .max(sy[2])
+        .ceil()
+        .min((height.saturating_sub(1)) as f32) as usize;
+
+    let sun = normalize3([0.55, 0.82, 0.42]);
+
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let w0 = edge_fn(sx[1], sy[1], sx[2], sy[2], fx, fy) * inv_area;
+            let w1 = edge_fn(sx[2], sy[2], sx[0], sy[0], fx, fy) * inv_area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                continue;
+            }
+
+            let z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
+            let idx = py * width + px;
+            if z < 0.0 || z > 1.0 || z >= depth_buf[idx] {
+                continue;
+            }
+
+            // Perspective-correct interpolation weights.
+            let pw0 = w0 * inv_w[0];
+            let pw1 = w1 * inv_w[1];
+            let pw2 = w2 * inv_w[2];
+            let inv_pw = 1.0 / (pw0 + pw1 + pw2);
+            let b0 = pw0 * inv_pw;
+            let b1 = pw1 * inv_pw;
+            let b2 = pw2 * inv_pw;
+
+            let pos = interp3(verts[0].pos, verts[1].pos, verts[2].pos, b0, b1, b2);
+            if pos[0] > preset.clip_x - 0.002 || pos[2] > preset.clip_z - 0.002 {
+                continue;
+            }
+
+            let view_dir = normalize3([eye[0] - pos[0], eye[1] - pos[1], eye[2] - pos[2]]);
+            if is_water {
+                let fresnel = (1.0 - view_dir[1].abs().clamp(0.0, 1.0)).powi(3);
+                let ripple = ((pos[0] * 1.4 + pos[2] * 1.1).sin() * 0.5 + 0.5) * 0.14;
+                let w_col = [
+                    lerp(verts[0].col[0] * 0.82, 0.55, fresnel * 0.65 + ripple),
+                    lerp(verts[0].col[1] * 0.82, 0.85, fresnel * 0.65 + ripple),
+                    lerp(verts[0].col[2] * 0.82, 0.98, fresnel * 0.65 + ripple),
+                ];
+                let alpha = (0.42 + fresnel * 0.22).clamp(0.0, 0.85);
+                let dst = color_buf[idx];
+                color_buf[idx] = [
+                    lerp(dst[0], w_col[0], alpha),
+                    lerp(dst[1], w_col[1], alpha),
+                    lerp(dst[2], w_col[2], alpha),
+                ];
+                continue;
+            }
+
+            let n = normalize3(interp3(
+                verts[0].norm,
+                verts[1].norm,
+                verts[2].norm,
+                b0,
+                b1,
+                b2,
+            ));
+            let base_col = interp3(verts[0].col, verts[1].col, verts[2].col, b0, b1, b2);
+
+            // Strata banding & subtle damp waterline darkening.
+            let strata = (pos[1] * 2.4 + (pos[0] * 0.35 + pos[2] * 0.35).sin() * 0.7).sin() * 0.04;
+            let wall_factor = 1.0 - n[1].abs();
+            let grain = strata * (0.45 + 0.55 * wall_factor);
+            let damp = 1.0 - smoothstep(WATER_LEVEL - 0.5, WATER_LEVEL + 1.8, pos[1]);
+            let damp_mul = 1.0 - damp * 0.20;
+
+            let albedo = [
+                (base_col[0] + grain).clamp(0.0, 1.0) * damp_mul,
+                (base_col[1] + grain).clamp(0.0, 1.0) * damp_mul,
+                (base_col[2] + grain).clamp(0.0, 1.0) * damp_mul,
+            ];
+
+            let diff = dot3(n, sun).max(0.0);
+            let cave_fill = dot3(n, view_dir).abs() * 0.14;
+            let cavity_ao = 0.76 + 0.24 * smoothstep(5.5, 16.0, pos[1]);
+            let sky_weight = n[1] * 0.5 + 0.5;
+            let amb = [
+                lerp(0.24, 0.36, sky_weight) * cavity_ao,
+                lerp(0.25, 0.42, sky_weight) * cavity_ao,
+                lerp(0.30, 0.48, sky_weight) * cavity_ao,
+            ];
+            let lit = diff * 0.80 + cave_fill;
+
+            depth_buf[idx] = z;
+            color_buf[idx] = [
+                albedo[0] * (amb[0] + lit),
+                albedo[1] * (amb[1] + lit),
+                albedo[2] * (amb[2] + lit),
+            ];
+        }
+    }
+}
+
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+fn interp3(a: [f32; 3], b: [f32; 3], c: [f32; 3], w0: f32, w1: f32, w2: f32) -> [f32; 3] {
+    [
+        a[0] * w0 + b[0] * w1 + c[0] * w2,
+        a[1] * w0 + b[1] * w1 + c[1] * w2,
+        a[2] * w0 + b[2] * w1 + c[2] * w2,
+    ]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn perspective(fov: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let f = 1.0 / (fov * 0.5).tan();
+    let nf = 1.0 / (near - far);
+    [
+        f / aspect,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        f,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        (far + near) * nf,
+        -1.0,
+        0.0,
+        0.0,
+        2.0 * far * near * nf,
+        0.0,
+    ]
+}
+
+fn look_at(eye: [f32; 3], ctr: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+    let z = normalize3([eye[0] - ctr[0], eye[1] - ctr[1], eye[2] - ctr[2]]);
+    let x = normalize3([
+        up[1] * z[2] - up[2] * z[1],
+        up[2] * z[0] - up[0] * z[2],
+        up[0] * z[1] - up[1] * z[0],
+    ]);
+    let y = [
+        z[1] * x[2] - z[2] * x[1],
+        z[2] * x[0] - z[0] * x[2],
+        z[0] * x[1] - z[1] * x[0],
+    ];
+    [
+        x[0],
+        y[0],
+        z[0],
+        0.0,
+        x[1],
+        y[1],
+        z[1],
+        0.0,
+        x[2],
+        y[2],
+        z[2],
+        0.0,
+        -dot3(x, eye),
+        -dot3(y, eye),
+        -dot3(z, eye),
+        1.0,
+    ]
+}
+
+fn mul4(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let mut out = [0.0_f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = a[r] * b[c * 4]
+                + a[4 + r] * b[c * 4 + 1]
+                + a[8 + r] * b[c * 4 + 2]
+                + a[12 + r] * b[c * 4 + 3];
+        }
+    }
+    out
+}
+
+fn transform_point(m: [f32; 16], p: [f32; 3]) -> [f32; 4] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+        m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15],
+    ]
+}
+
+/// Encodes an 8-bit RGB image into a valid standalone PNG byte stream using
+/// stored (uncompressed) zlib/DEFLATE blocks—zero external crate dependencies.
+#[allow(clippy::cast_possible_truncation)]
+fn encode_png_rgb(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(height * (1 + width * 3));
+    for y in 0..height {
+        raw.push(0); // filter type 0 (None)
+        let row_start = y * width * 3;
+        raw.extend_from_slice(&rgb[row_start..row_start + width * 3]);
+    }
+
+    // Wrap raw scanlines in a valid zlib stream of stored DEFLATE blocks.
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let len = (raw.len() - offset).min(65535);
+        let is_final = u8::from(offset + len >= raw.len());
+        zlib.push(is_final);
+        let len16 = len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + len]);
+        offset += len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(2); // color type: Truecolor RGB
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    write_png_chunk(&mut png, *b"IHDR", &ihdr);
+    write_png_chunk(&mut png, *b"IDAT", &zlib);
+    write_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32(chunk_type, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let mut s1 = 1_u32;
+    let mut s2 = 0_u32;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn crc32(chunk_type: [u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
