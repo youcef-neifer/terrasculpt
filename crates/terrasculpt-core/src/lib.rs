@@ -11,6 +11,7 @@ pub mod mechanics;
 pub mod mesh;
 pub mod query;
 pub mod sculpt;
+pub mod sdf;
 pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
@@ -31,6 +32,10 @@ pub use query::{RaycastHit, aabb_intersects_solid, raycast};
 pub use sculpt::{
     CarveCapsule, CarveSphere, DepositBrush, DigBrush, Falloff, FlattenBrush, RaiseBrush, SculptOp,
     SculptResult, SmoothBrush, dig_efficiency,
+};
+pub use sdf::{
+    SdfBoundaryMode, SdfConfig, column_nearest_material, column_signed_distance, sample_sdf,
+    sample_sdf_gradient, sample_sdf_material,
 };
 pub use world::{CHUNK_SIZE, Chunk, ChunkCoord, TerrainWorld};
 
