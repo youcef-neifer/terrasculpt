@@ -306,6 +306,13 @@ impl WaterField {
             .map_or([0.0, 0.0], |idx| self.velocity[idx])
     }
 
+    /// Returns the 4-way cardinal outflow fluxes `[Left(-X), Right(+X), Back(-Z), Front(+Z)]`
+    /// in m³/s at column `(cx, cz)`, or `[0.0; 4]` if out of bounds.
+    #[must_use]
+    pub fn flux_at(&self, cx: i32, cz: i32) -> [f32; 4] {
+        self.index_of(cx, cz).map_or([0.0; 4], |idx| self.flux[idx])
+    }
+
     /// Returns the water surface elevation `terrain_height + depth` at `(cx, cz)`
     /// if the column is inside the grid and holds positive water depth.
     #[must_use]
