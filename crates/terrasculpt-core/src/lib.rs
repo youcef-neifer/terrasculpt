@@ -25,7 +25,7 @@ pub use mechanics::{
 pub use mesh::{
     MAX_MESH_LOD, MeshBuffer, MeshExtractionMode, MeshSink, MeshVertex, MeshingConfig,
     extract_chunk_mesh, extract_chunk_mesh_buffer, extract_chunk_mesh_buffer_with_config,
-    extract_chunk_mesh_with_config,
+    extract_chunk_mesh_with_config, fair_mesh_buffer,
 };
 pub use query::{RaycastHit, aabb_intersects_solid, raycast};
 pub use sculpt::{
