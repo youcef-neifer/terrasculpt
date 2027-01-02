@@ -10,6 +10,7 @@
 //! - Implements [`MoistureField`] so `TerraSculpt`'s geotechnical soil mechanics
 //!   can directly sample live surface wetness.
 
+use crate::material::presets;
 use crate::mechanics::MoistureField;
 use crate::world::{CHUNK_SIZE, TerrainWorld};
 
@@ -18,6 +19,116 @@ const DIR_LEFT: usize = 0; // -X
 const DIR_RIGHT: usize = 1; // +X
 const DIR_BACK: usize = 2; // -Z
 const DIR_FRONT: usize = 3; // +Z
+
+/// Physical state passed to a [`HydraulicFlowModel`] when computing directional
+/// outflow discharge across a cell face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HydraulicFluxContext {
+    /// Previous directional outflow flux in m³/s.
+    pub prev_flux: f32,
+    /// Water surface elevation difference `h_src - h_dst` in meters.
+    pub head_diff: f32,
+    /// Source water column depth in meters.
+    pub depth: f32,
+    /// Effective flow depth across the cell face (`max(h_src, h_dst) - max(z_src, z_dst)`) in meters.
+    pub face_depth: f32,
+    /// Gravitational acceleration in m/s².
+    pub gravity: f32,
+    /// Cell spacing / flow length in meters.
+    pub cell_size: f32,
+    /// Effective Manning's bed-roughness coefficient `n` (s / m^(1/3)).
+    pub roughness: f32,
+    /// Multiplicative damping fallback in `[0.0, 1.0]` (used by legacy pipe models).
+    pub damping: f32,
+    /// Cross-sectional pipe scaling factor (used by legacy pipe models).
+    pub pipe_area_scale: f32,
+    /// Simulation timestep in seconds.
+    pub dt: f32,
+}
+
+/// Pluggable hydraulic flow and bed-friction formula for [`WaterField`].
+///
+/// Allows callers to use the built-in physically grounded [`ManningFlowModel`]
+/// (local-inertial Saint-Venant with semi-implicit Manning bed friction) or
+/// inject any custom hydrological resistance/discharge equation via
+/// [`WaterField::step_with_model`].
+pub trait HydraulicFlowModel {
+    /// Computes the updated non-negative outflow volumetric flux (m³/s) across a cell face.
+    fn update_flux(&self, ctx: HydraulicFluxContext) -> f32;
+}
+
+/// Local-inertial Saint-Venant flow model with semi-implicit Manning bed friction
+/// (Bates, Horritt & Fewtrell, 2010).
+///
+/// Updates unit discharge `q = Q / dx` as:
+/// `q_new = (q_prev + g * h_f * dt * (dh / dx)) / (1 + g * dt * n^2 * |q_prev| / h_f^(7/3))`
+///
+/// This formulation is unconditionally stable for bed friction at shallow depths,
+/// naturally slows thin sheet flow over rough topsoil/rock while preserving
+/// momentum in deeper channels, and runs in sub-millisecond CPU time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManningFlowModel {
+    /// Multiplier applied to per-material Manning's roughness `n` (default `1.0`).
+    pub roughness_scale: f32,
+    /// Minimum hydraulic depth floor in meters to avoid singular friction (default `0.01`).
+    pub min_flow_depth: f32,
+}
+
+impl Default for ManningFlowModel {
+    fn default() -> Self {
+        Self {
+            roughness_scale: 1.0,
+            min_flow_depth: 0.01,
+        }
+    }
+}
+
+impl HydraulicFlowModel for ManningFlowModel {
+    #[inline]
+    fn update_flux(&self, ctx: HydraulicFluxContext) -> f32 {
+        let cs = ctx.cell_size.max(1e-4);
+        let dt = ctx.dt.max(1e-5);
+        let h_f = ctx.face_depth.max(self.min_flow_depth.max(1e-4));
+        let q_prev = (ctx.prev_flux / cs) * ctx.damping.clamp(0.0, 1.0);
+        let slope = ctx.head_diff / cs;
+        // Analytical 2D local-inertial CFL condition: g * h_f * dt^2 / dx^2 <= 0.24.
+        // Leaves shallow/channelized flow completely untouched (g_eff == g) while
+        // preventing checkerboard wave blowups in deep basins at large timesteps.
+        let g_cfl = 0.24 * cs * cs / (h_f * dt * dt);
+        let g_eff = ctx.gravity.min(g_cfl);
+        let q_num = q_prev + g_eff * h_f * dt * slope;
+        if q_num <= 0.0 {
+            return 0.0;
+        }
+        let n = (ctx.roughness * self.roughness_scale).max(0.0);
+        let denom = if n > 0.0 {
+            let h_pow = h_f.powf(7.0 / 3.0).max(1e-6);
+            1.0 + g_eff * dt * n * n * q_prev.abs() / h_pow
+        } else {
+            1.0
+        };
+        let q_raw = q_num / denom;
+        let q_froude = h_f * (g_eff * h_f).sqrt();
+        ((q_raw.min(q_froude)) * cs).max(0.0)
+    }
+}
+
+/// Legacy uniform-damping virtual-pipe flow model (Mei, Decaudin & Hu, 2007).
+///
+/// Retained as an optional [`HydraulicFlowModel`] for callers that prefer
+/// constant-damping pipe behavior or A/B benchmarking against [`ManningFlowModel`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VirtualPipeFlowModel;
+
+impl HydraulicFlowModel for VirtualPipeFlowModel {
+    #[inline]
+    fn update_flux(&self, ctx: HydraulicFluxContext) -> f32 {
+        let cs = ctx.cell_size.max(1e-4);
+        let pipe_area = ctx.pipe_area_scale.max(1e-4) * cs * cs;
+        let flux_factor = ctx.dt * pipe_area * ctx.gravity / cs;
+        (ctx.damping * ctx.prev_flux + flux_factor * ctx.head_diff).max(0.0)
+    }
+}
 
 /// Configuration parameters for [`WaterField::step`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,6 +292,8 @@ pub struct WaterField {
     terrain_height: Vec<f32>,
     /// Cached top-stratum hydraulic permeability per cell in `[0.0, 1.0]`.
     permeability: Vec<f32>,
+    /// Cached top-stratum Manning's bed roughness `n` (s / m^(1/3)) per cell.
+    roughness: Vec<f32>,
     /// Subsurface aquifer water-table elevation `y_gw(x, z)` in world units.
     groundwater: Vec<f32>,
     /// Reusable scratch buffer for conservative Darcy seepage deltas.
@@ -219,6 +332,7 @@ impl WaterField {
             velocity: vec![[0.0; 2]; count],
             terrain_height: vec![0.0; count],
             permeability: vec![0.2; count],
+            roughness: vec![0.035; count],
             groundwater: vec![0.0; count],
             groundwater_scratch: vec![0.0; count],
             capillary_height: 2.5,
@@ -499,13 +613,26 @@ impl WaterField {
         }
     }
 
-    /// Advances the shallow-water pipe simulation by `dt` seconds against `world`.
-    #[allow(clippy::too_many_lines)]
+    /// Advances the coupled hydrological simulation by `dt` seconds against
+    /// `world` using the default local-inertial [`ManningFlowModel`].
     pub fn step(
         &mut self,
         world: &TerrainWorld,
         dt: f32,
         config: WaterSimConfig,
+    ) -> WaterStepReport {
+        self.step_with_model(world, dt, config, &ManningFlowModel::default())
+    }
+
+    /// Advances the coupled hydrological simulation by `dt` seconds against
+    /// `world` using a caller-supplied [`HydraulicFlowModel`] formula.
+    #[allow(clippy::too_many_lines)]
+    pub fn step_with_model<M: HydraulicFlowModel + ?Sized>(
+        &mut self,
+        world: &TerrainWorld,
+        dt: f32,
+        config: WaterSimConfig,
+        flow_model: &M,
     ) -> WaterStepReport {
         if self.is_empty() || !dt.is_finite() || dt <= 0.0 {
             return WaterStepReport {
@@ -525,11 +652,12 @@ impl WaterField {
         } else {
             9.81
         };
-        let pipe_area = if config.pipe_area.is_finite() && config.pipe_area > 0.0 {
-            config.pipe_area * cell_area
+        let pipe_area_scale = if config.pipe_area.is_finite() && config.pipe_area > 0.0 {
+            config.pipe_area
         } else {
-            cell_area
+            1.0
         };
+        let pipe_area = pipe_area_scale * cell_area;
         let pipe_len = if config.pipe_length.is_finite() && config.pipe_length > 1e-4 {
             config.pipe_length
         } else {
@@ -542,7 +670,7 @@ impl WaterField {
         };
         let flux_factor = dt * pipe_area * gravity / pipe_len;
 
-        // 1. Update 4-way outflow pipe fluxes with CFL mass-conservation scaling.
+        // 1. Update 4-way outflow fluxes via the pluggable HydraulicFlowModel with CFL scaling.
         for lz in 0..length {
             for lx in 0..width {
                 let idx = lz * width + lx;
@@ -551,52 +679,53 @@ impl WaterField {
                     self.flux[idx] = [0.0; 4];
                     continue;
                 }
-                let h_cur = self.terrain_height[idx] + d_cur;
+                let z_cur = self.terrain_height[idx];
+                let h_cur = z_cur + d_cur;
+                let rough_cur = self.roughness[idx];
                 let mut flux = self.flux[idx];
 
-                // Left (-X)
-                flux[DIR_LEFT] = if lx > 0 {
-                    let nb = idx - 1;
-                    let dh = h_cur - (self.terrain_height[nb] + self.depth[nb]);
-                    (damping * flux[DIR_LEFT] + flux_factor * dh).max(0.0)
-                } else if config.open_boundaries {
-                    (damping * flux[DIR_LEFT] + flux_factor * d_cur).max(0.0)
-                } else {
-                    0.0
+                let compute_face = |prev_flux: f32, nb_opt: Option<usize>| -> f32 {
+                    if let Some(nb) = nb_opt {
+                        let z_nb = self.terrain_height[nb];
+                        let h_nb = z_nb + self.depth[nb];
+                        let head_diff = h_cur - h_nb;
+                        let face_depth = (h_cur.max(h_nb) - z_cur.max(z_nb)).max(0.0);
+                        let roughness = f32::midpoint(rough_cur, self.roughness[nb]);
+                        flow_model.update_flux(HydraulicFluxContext {
+                            prev_flux,
+                            head_diff,
+                            depth: d_cur,
+                            face_depth,
+                            gravity,
+                            cell_size: pipe_len,
+                            roughness,
+                            damping,
+                            pipe_area_scale,
+                            dt,
+                        })
+                    } else if config.open_boundaries {
+                        flow_model.update_flux(HydraulicFluxContext {
+                            prev_flux,
+                            head_diff: d_cur,
+                            depth: d_cur,
+                            face_depth: d_cur,
+                            gravity,
+                            cell_size: pipe_len,
+                            roughness: rough_cur,
+                            damping,
+                            pipe_area_scale,
+                            dt,
+                        })
+                    } else {
+                        0.0
+                    }
                 };
 
-                // Right (+X)
-                flux[DIR_RIGHT] = if lx + 1 < width {
-                    let nb = idx + 1;
-                    let dh = h_cur - (self.terrain_height[nb] + self.depth[nb]);
-                    (damping * flux[DIR_RIGHT] + flux_factor * dh).max(0.0)
-                } else if config.open_boundaries {
-                    (damping * flux[DIR_RIGHT] + flux_factor * d_cur).max(0.0)
-                } else {
-                    0.0
-                };
-
-                // Back (-Z)
-                flux[DIR_BACK] = if lz > 0 {
-                    let nb = idx - width;
-                    let dh = h_cur - (self.terrain_height[nb] + self.depth[nb]);
-                    (damping * flux[DIR_BACK] + flux_factor * dh).max(0.0)
-                } else if config.open_boundaries {
-                    (damping * flux[DIR_BACK] + flux_factor * d_cur).max(0.0)
-                } else {
-                    0.0
-                };
-
-                // Front (+Z)
-                flux[DIR_FRONT] = if lz + 1 < length {
-                    let nb = idx + width;
-                    let dh = h_cur - (self.terrain_height[nb] + self.depth[nb]);
-                    (damping * flux[DIR_FRONT] + flux_factor * dh).max(0.0)
-                } else if config.open_boundaries {
-                    (damping * flux[DIR_FRONT] + flux_factor * d_cur).max(0.0)
-                } else {
-                    0.0
-                };
+                flux[DIR_LEFT] = compute_face(flux[DIR_LEFT], (lx > 0).then(|| idx - 1));
+                flux[DIR_RIGHT] = compute_face(flux[DIR_RIGHT], (lx + 1 < width).then(|| idx + 1));
+                flux[DIR_BACK] = compute_face(flux[DIR_BACK], (lz > 0).then(|| idx - width));
+                flux[DIR_FRONT] =
+                    compute_face(flux[DIR_FRONT], (lz + 1 < length).then(|| idx + width));
 
                 let out_vol = (flux[0] + flux[1] + flux[2] + flux[3]) * dt;
                 let max_vol = d_cur * cell_area;
@@ -1059,6 +1188,14 @@ impl WaterField {
                     self.permeability[idx] = mats
                         .get(top_iv.material)
                         .map_or(0.2, |props| props.permeability);
+                    self.roughness[idx] = match top_iv.material {
+                        presets::CLAY => 0.024,
+                        presets::SAND => 0.028,
+                        presets::LIMESTONE => 0.036,
+                        presets::GRANITE | presets::BEDROCK => 0.042,
+                        presets::TOPSOIL => 0.055,
+                        _ => 0.035,
+                    };
 
                     // Locate the lowest underground air void between consecutive solid intervals.
                     let mut found_void = None;
@@ -1215,6 +1352,91 @@ impl WaterField {
         let origin_z = (z_start as f32 + 0.5) * cs;
         let band = (1.5 * cs).max(vy * 2.0);
 
+        // Precompute 1-ring shoreline bank extensions so water planes extend
+        // horizontally into rising terrain banks and cavern walls instead of
+        // pulling inward with serrated wet/dry steps.
+        let cell_count = self.width * self.length;
+        let mut bank_surf_top = vec![f32::NAN; cell_count];
+        let mut bank_cave_top = vec![f32::NAN; cell_count];
+        for lz in 0..self.length {
+            for lx in 0..self.width {
+                let idx = lz * self.width + lx;
+                let mut surf_sum = 0.0_f32;
+                let mut surf_cnt = 0u32;
+                let mut cave_sum = 0.0_f32;
+                let mut cave_cnt = 0u32;
+                let check_nb = |nb: usize,
+                                s_sum: &mut f32,
+                                s_cnt: &mut u32,
+                                c_sum: &mut f32,
+                                c_cnt: &mut u32| {
+                    if self.depth[idx] < thresh && self.depth[nb] >= thresh {
+                        let w_top = self.terrain_height[nb] + self.depth[nb];
+                        if self.terrain_height[idx] > w_top + 0.05 * cs {
+                            *s_sum += w_top;
+                            *s_cnt += 1;
+                        }
+                    }
+                    let cur_has_cave =
+                        self.cave_floor[idx].is_finite() && self.cave_depth[idx] >= thresh;
+                    if !cur_has_cave
+                        && self.cave_floor[nb].is_finite()
+                        && self.cave_depth[nb] >= thresh
+                    {
+                        let c_top = self.cave_floor[nb] + self.cave_depth[nb];
+                        let is_wall_or_bank = !self.cave_floor[idx].is_finite()
+                            || self.cave_floor[idx] > c_top + 0.05 * cs;
+                        if is_wall_or_bank {
+                            *c_sum += c_top;
+                            *c_cnt += 1;
+                        }
+                    }
+                };
+                if lx > 0 {
+                    check_nb(
+                        idx - 1,
+                        &mut surf_sum,
+                        &mut surf_cnt,
+                        &mut cave_sum,
+                        &mut cave_cnt,
+                    );
+                }
+                if lx + 1 < self.width {
+                    check_nb(
+                        idx + 1,
+                        &mut surf_sum,
+                        &mut surf_cnt,
+                        &mut cave_sum,
+                        &mut cave_cnt,
+                    );
+                }
+                if lz > 0 {
+                    check_nb(
+                        idx - self.width,
+                        &mut surf_sum,
+                        &mut surf_cnt,
+                        &mut cave_sum,
+                        &mut cave_cnt,
+                    );
+                }
+                if lz + 1 < self.length {
+                    check_nb(
+                        idx + self.width,
+                        &mut surf_sum,
+                        &mut surf_cnt,
+                        &mut cave_sum,
+                        &mut cave_cnt,
+                    );
+                }
+                if surf_cnt > 0 {
+                    bank_surf_top[idx] = surf_sum / surf_cnt as f32;
+                }
+                if cave_cnt > 0 {
+                    bank_cave_top[idx] = cave_sum / cave_cnt as f32;
+                }
+            }
+        }
+
         let mut sdf = vec![band; nx * nz * ny];
         for sz in 0..nz {
             let wz = origin_z + sz as f32 * cs;
@@ -1236,10 +1458,42 @@ impl WaterField {
                 let col_base = (sz * nx + sx) * ny;
                 for sy in 0..ny {
                     let wy = origin_y + sy as f32 * vy;
-                    let v00 = self.column_water_sdf(c_idxs[0], wy, thresh, min_slab, band);
-                    let v10 = self.column_water_sdf(c_idxs[1], wy, thresh, min_slab, band);
-                    let v01 = self.column_water_sdf(c_idxs[2], wy, thresh, min_slab, band);
-                    let v11 = self.column_water_sdf(c_idxs[3], wy, thresh, min_slab, band);
+                    let v00 = self.column_water_sdf(
+                        c_idxs[0],
+                        wy,
+                        thresh,
+                        min_slab,
+                        band,
+                        &bank_surf_top,
+                        &bank_cave_top,
+                    );
+                    let v10 = self.column_water_sdf(
+                        c_idxs[1],
+                        wy,
+                        thresh,
+                        min_slab,
+                        band,
+                        &bank_surf_top,
+                        &bank_cave_top,
+                    );
+                    let v01 = self.column_water_sdf(
+                        c_idxs[2],
+                        wy,
+                        thresh,
+                        min_slab,
+                        band,
+                        &bank_surf_top,
+                        &bank_cave_top,
+                    );
+                    let v11 = self.column_water_sdf(
+                        c_idxs[3],
+                        wy,
+                        thresh,
+                        min_slab,
+                        band,
+                        &bank_surf_top,
+                        &bank_cave_top,
+                    );
                     let dx0 = v00 + (v10 - v00) * tx;
                     let dx1 = v01 + (v11 - v01) * tx;
                     sdf[col_base + sy] = dx0 + (dx1 - dx0) * tz;
@@ -1442,6 +1696,7 @@ impl WaterField {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn column_water_sdf(
         &self,
         idx_opt: Option<usize>,
@@ -1449,6 +1704,8 @@ impl WaterField {
         thresh: f32,
         min_slab: f32,
         band: f32,
+        bank_surf_top: &[f32],
+        bank_cave_top: &[f32],
     ) -> f32 {
         let Some(idx) = idx_opt else {
             return band;
@@ -1459,10 +1716,20 @@ impl WaterField {
             let bot = self.terrain_height[idx].min(top - min_slab);
             let d = (bot - wy).max(wy - top);
             best = best.min(d);
+        } else if bank_surf_top[idx].is_finite() {
+            let top = bank_surf_top[idx];
+            let bot = top - min_slab;
+            let d = (bot - wy).max(wy - top);
+            best = best.min(d);
         }
         if self.cave_floor[idx].is_finite() && self.cave_depth[idx] >= thresh {
             let top = self.cave_floor[idx] + self.cave_depth[idx];
             let bot = self.cave_floor[idx].min(top - min_slab);
+            let d = (bot - wy).max(wy - top);
+            best = best.min(d);
+        } else if bank_cave_top[idx].is_finite() {
+            let top = bank_cave_top[idx];
+            let bot = top - min_slab;
             let d = (bot - wy).max(wy - top);
             best = best.min(d);
         }
@@ -1972,5 +2239,152 @@ mod tests {
         );
         assert!(has_bottom, "expected 3D water volume bottom faces");
         assert!(has_sides, "expected 3D water volume side walls");
+    }
+
+    #[test]
+    fn manning_roughness_slows_flow_on_rough_topsoil_versus_smooth_clay() {
+        let build_slope = |mat| {
+            let mut world = TerrainWorld::new(1.0, crate::MaterialRegistry::with_earth_presets());
+            for z in 0..8 {
+                for x in 0..16 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let h = 10.0 - (x as f32) * 0.04;
+                    world.column_mut(x, z).insert_material(0.0, h, mat);
+                }
+            }
+            let mut water = WaterField::from_world_chunks(&world);
+            for z in 1..7 {
+                for x in 0..14 {
+                    water.add_water(x, z, 0.12);
+                }
+            }
+            let cfg = WaterSimConfig {
+                open_boundaries: true,
+                ..WaterSimConfig::default()
+            };
+            for _ in 0..40 {
+                let _ = water.step(&world, 0.04, cfg);
+            }
+            water.velocity_at(7, 4)[0]
+        };
+
+        let clay_speed = build_slope(presets::CLAY);
+        let topsoil_speed = build_slope(presets::TOPSOIL);
+        assert!(
+            clay_speed > topsoil_speed * 1.05,
+            "expected smooth clay ({clay_speed:.3} m/s) to flow faster than rough topsoil ({topsoil_speed:.3} m/s)"
+        );
+    }
+
+    #[test]
+    fn deep_pool_manning_flow_remains_flat_and_stable_at_large_dt() {
+        let mut world = TerrainWorld::new(0.5, crate::MaterialRegistry::with_earth_presets());
+        for z in 0..32 {
+            for x in 0..32 {
+                #[allow(clippy::cast_precision_loss)]
+                let r = ((x as f32 - 16.0).hypot(z as f32 - 16.0)) * 0.5;
+                let h = if r < 4.5 { 8.0 + r * 0.6 } else { 14.0 };
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::CLAY);
+            }
+        }
+        let mut water = WaterField::from_world_chunks(&world);
+        let cfg = WaterSimConfig::hydrological();
+        for step in 0..100 {
+            if step < 70 {
+                water.add_spring(&world, 8.0, 8.0, 2.0, 2.8, 0.08);
+            }
+            let r = water.step(&world, 0.08, cfg);
+            assert!(
+                r.max_depth < 6.0,
+                "expected deep pool to stay flat without CFL spikes, got max_depth={:.2} at step {step}",
+                r.max_depth
+            );
+        }
+    }
+
+    #[test]
+    fn custom_hydraulic_flow_model_can_be_plugged_into_step_with_model() {
+        struct ScaledPipeModel(f32);
+        impl HydraulicFlowModel for ScaledPipeModel {
+            fn update_flux(&self, ctx: HydraulicFluxContext) -> f32 {
+                VirtualPipeFlowModel.update_flux(ctx) * self.0
+            }
+        }
+
+        let world = make_flat_world(16, 1.0, 10.0);
+        let mut slow = WaterField::from_world_chunks(&world);
+        let mut fast = WaterField::from_world_chunks(&world);
+        slow.add_water(8, 8, 2.0);
+        fast.add_water(8, 8, 2.0);
+
+        let initial_vol = slow.total_volume();
+        for _ in 0..10 {
+            let _ = slow.step_with_model(
+                &world,
+                0.05,
+                WaterSimConfig::default(),
+                &ScaledPipeModel(0.25),
+            );
+            let _ = fast.step_with_model(
+                &world,
+                0.05,
+                WaterSimConfig::default(),
+                &ScaledPipeModel(1.0),
+            );
+        }
+
+        assert!(
+            (slow.total_volume() - initial_vol).abs() < 1e-3,
+            "expected exact mass conservation with custom flow model"
+        );
+        assert!(
+            slow.depth_at(8, 8) > fast.depth_at(8, 8),
+            "expected slower custom flow model to retain more center depth"
+        );
+    }
+
+    #[test]
+    fn shoreline_bank_extension_reaches_rising_bank_smoothly() {
+        let mut world = TerrainWorld::new(1.0, crate::MaterialRegistry::with_earth_presets());
+        for z in 0..16 {
+            for x in 0..16 {
+                #[allow(clippy::cast_precision_loss)]
+                let dist = ((x as f32 - 7.5).hypot(z as f32 - 7.5)).max(0.0);
+                let h = if dist < 2.5 { 8.0 } else { 11.0 };
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, h, presets::CLAY);
+            }
+        }
+        let mut water = WaterField::from_world_chunks(&world);
+        for z in 6..10 {
+            for x in 6..10 {
+                let top_y = world
+                    .column(x, z)
+                    .and_then(|c| c.intervals().last().map(|iv| iv.y_max))
+                    .unwrap_or(11.0);
+                if top_y < 9.0 {
+                    water.add_water(x, z, 1.5);
+                }
+            }
+        }
+        let _ = water.step(&world, 0.05, WaterSimConfig::default());
+        let mesh = water.extract_mesh(0.05);
+        assert!(!mesh.is_empty());
+
+        // Bank extension should push water surface vertices cleanly to/past radius 2.5
+        // so the water plane meets the rising basin wall without a gap.
+        let max_r = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.normal[1] > 0.5)
+            .map(|v| (v.position[0] - 8.0).hypot(v.position[2] - 8.0))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_r >= 2.3,
+            "expected shoreline water surface to reach rising bank (r >= 2.3), got {max_r:.2}"
+        );
     }
 }
