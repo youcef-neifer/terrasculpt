@@ -117,6 +117,52 @@ pub struct WaterStepReport {
     pub cave_inflow_volume: f32,
 }
 
+/// A single vertex in an extracted water surface mesh.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WaterMeshVertex {
+    /// World-space `[x, y, z]` position on the water surface.
+    pub position: [f32; 3],
+    /// Outward-facing (`+Y`) unit surface normal `[nx, ny, nz]`.
+    pub normal: [f32; 3],
+    /// Horizontal flow discharge velocity `[u, v]` in m/s.
+    pub velocity: [f32; 2],
+    /// Water column depth beneath this vertex in world units.
+    pub depth: f32,
+}
+
+/// Indexed triangle mesh representing simulated surface pools, streams, and
+/// flooded underground cavern pools extracted from a [`WaterField`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WaterMeshBuffer {
+    /// Water surface vertices.
+    pub vertices: Vec<WaterMeshVertex>,
+    /// Counter-clockwise upward-facing triangle indices (`3 * triangle_count`).
+    pub indices: Vec<u32>,
+}
+
+impl WaterMeshBuffer {
+    /// Creates an empty [`WaterMeshBuffer`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if the mesh contains no triangles.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// Returns the number of triangles in the water mesh.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+}
+
 /// Bounded 2D shallow-water virtual-pipe grid, coupled dynamic aquifer, and
 /// underground cave-flooding layer synchronized with [`TerrainWorld`].
 #[derive(Debug, Clone)]
@@ -1037,6 +1083,410 @@ impl WaterField {
         }
     }
 
+    /// Extracts a closed, watertight **3D volumetric** water mesh using on-the-fly
+    /// **Surface Nets** over a transient narrow-band 3D signed distance field of
+    /// all wet surface pools/streams (`depth >= min_depth`) and flooded underground
+    /// caverns (`cave_depth >= min_depth`).
+    ///
+    /// Produces smooth organic 3D shorelines, rounded water volume walls, and real
+    /// vertical thickness from bed to surface—matching `TerraSculpt`'s Surface Nets
+    /// terrain extractor with zero persistent 3D voxel memory.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
+    pub fn extract_mesh(&self, min_depth: f32) -> WaterMeshBuffer {
+        const NO_VERT: u32 = u32::MAX;
+        const CORNERS: [[usize; 3]; 8] = [
+            [0, 0, 0],
+            [1, 0, 0],
+            [0, 1, 0],
+            [1, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [0, 1, 1],
+            [1, 1, 1],
+        ];
+        const CORNERS_F: [[f32; 3]; 8] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        const EDGES: [[usize; 2]; 12] = [
+            [0, 1],
+            [2, 3],
+            [4, 5],
+            [6, 7],
+            [0, 2],
+            [1, 3],
+            [4, 6],
+            [5, 7],
+            [0, 4],
+            [1, 5],
+            [2, 6],
+            [3, 7],
+        ];
+
+        let mut out = WaterMeshBuffer::new();
+        if self.is_empty() {
+            return out;
+        }
+        let thresh = if min_depth.is_finite() {
+            min_depth.max(1e-5)
+        } else {
+            1e-3
+        };
+
+        let cs = self.cell_size;
+        let vy = (cs * 0.5).clamp(0.125, 0.25);
+        let min_slab = vy * 1.25;
+
+        // 1. Find tight 3D bounding box of all active wet surface & cave water spans.
+        let mut min_lx = self.width;
+        let mut max_lx = 0usize;
+        let mut min_lz = self.length;
+        let mut max_lz = 0usize;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut any_wet = false;
+
+        for lz in 0..self.length {
+            for lx in 0..self.width {
+                let idx = lz * self.width + lx;
+                let mut col_wet = false;
+                if self.depth[idx] >= thresh {
+                    let top = self.terrain_height[idx] + self.depth[idx];
+                    let bot = self.terrain_height[idx].min(top - min_slab);
+                    min_y = min_y.min(bot);
+                    max_y = max_y.max(top);
+                    col_wet = true;
+                }
+                if self.cave_floor[idx].is_finite() && self.cave_depth[idx] >= thresh {
+                    let top = self.cave_floor[idx] + self.cave_depth[idx];
+                    let bot = self.cave_floor[idx].min(top - min_slab);
+                    min_y = min_y.min(bot);
+                    max_y = max_y.max(top);
+                    col_wet = true;
+                }
+                if col_wet {
+                    any_wet = true;
+                    min_lx = min_lx.min(lx);
+                    max_lx = max_lx.max(lx);
+                    min_lz = min_lz.min(lz);
+                    max_lz = max_lz.max(lz);
+                }
+            }
+        }
+        if !any_wet || !min_y.is_finite() || !max_y.is_finite() {
+            return out;
+        }
+
+        // 2. Build a transient padded 3D water SDF grid over only the active wet region.
+        let pad_xz = 2i32;
+        let x_start = (self.origin_x + min_lx as i32) - pad_xz;
+        let x_end = (self.origin_x + max_lx as i32 + 1) + pad_xz;
+        let z_start = (self.origin_z + min_lz as i32) - pad_xz;
+        let z_end = (self.origin_z + max_lz as i32 + 1) + pad_xz;
+        let y_start = (min_y / vy).floor() as i32 - 2;
+        let y_end = (max_y / vy).ceil() as i32 + 2;
+
+        let nx = (x_end - x_start + 1).max(3) as usize;
+        let ny = (y_end - y_start + 1).max(3) as usize;
+        let nz = (z_end - z_start + 1).max(3) as usize;
+
+        let origin_x = (x_start as f32 + 0.5) * cs;
+        let origin_y = y_start as f32 * vy;
+        let origin_z = (z_start as f32 + 0.5) * cs;
+        let band = (1.5 * cs).max(vy * 2.0);
+
+        let mut sdf = vec![band; nx * nz * ny];
+        for sz in 0..nz {
+            let wz = origin_z + sz as f32 * cs;
+            let fz = wz / cs - 0.5;
+            let z0 = fz.floor() as i32;
+            let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+            for sx in 0..nx {
+                let wx = origin_x + sx as f32 * cs;
+                let fx = wx / cs - 0.5;
+                let x0 = fx.floor() as i32;
+                let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+
+                let c_idxs = [
+                    self.index_of(x0, z0),
+                    self.index_of(x0 + 1, z0),
+                    self.index_of(x0, z0 + 1),
+                    self.index_of(x0 + 1, z0 + 1),
+                ];
+                let col_base = (sz * nx + sx) * ny;
+                for sy in 0..ny {
+                    let wy = origin_y + sy as f32 * vy;
+                    let v00 = self.column_water_sdf(c_idxs[0], wy, thresh, min_slab, band);
+                    let v10 = self.column_water_sdf(c_idxs[1], wy, thresh, min_slab, band);
+                    let v01 = self.column_water_sdf(c_idxs[2], wy, thresh, min_slab, band);
+                    let v11 = self.column_water_sdf(c_idxs[3], wy, thresh, min_slab, band);
+                    let dx0 = v00 + (v10 - v00) * tx;
+                    let dx1 = v01 + (v11 - v01) * tx;
+                    sdf[col_base + sy] = dx0 + (dx1 - dx0) * tz;
+                }
+            }
+        }
+
+        let sample_grid =
+            |sx: usize, sy: usize, sz: usize| -> f32 { sdf[(sz * nx + sx) * ny + sy] };
+        let grid_grad = |sx: usize, sy: usize, sz: usize| -> [f32; 3] {
+            let x0 = sx.saturating_sub(1);
+            let x1 = (sx + 1).min(nx - 1);
+            let y0 = sy.saturating_sub(1);
+            let y1 = (sy + 1).min(ny - 1);
+            let z0 = sz.saturating_sub(1);
+            let z1 = (sz + 1).min(nz - 1);
+            let gx = (sample_grid(x1, sy, sz) - sample_grid(x0, sy, sz)) / cs;
+            let gy = (sample_grid(sx, y1, sz) - sample_grid(sx, y0, sz)) / vy;
+            let gz = (sample_grid(sx, sy, z1) - sample_grid(sx, sy, z0)) / cs;
+            let len = (gx * gx + gy * gy + gz * gz).sqrt();
+            if len > 1e-6 && len.is_finite() {
+                [gx / len, gy / len, gz / len]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        };
+
+        // 3. Surface Nets Pass 1: Place one dual vertex per sign-changing 3D cell.
+        let cx_count = nx - 1;
+        let cy_count = ny - 1;
+        let cz_count = nz - 1;
+        let mut cell_to_vert = vec![NO_VERT; cx_count * cy_count * cz_count];
+
+        for cz in 0..cz_count {
+            for cx in 0..cx_count {
+                let col_base = (cz * cx_count + cx) * cy_count;
+                for cy in 0..cy_count {
+                    let mut d = [0.0_f32; 8];
+                    let mut mask = 0u8;
+                    for (i, &[ox, oy, oz]) in CORNERS.iter().enumerate() {
+                        let val = sample_grid(cx + ox, cy + oy, cz + oz);
+                        d[i] = val;
+                        if val < 0.0 {
+                            mask |= 1u8 << i;
+                        }
+                    }
+                    if mask == 0 || mask == 0xFF {
+                        continue;
+                    }
+
+                    let mut sum = [0.0_f32; 3];
+                    let mut crossings = 0u32;
+                    for &[a, b] in &EDGES {
+                        if (d[a] < 0.0) != (d[b] < 0.0) {
+                            let denom = d[a] - d[b];
+                            let t = if denom.abs() > 1e-12 {
+                                (d[a] / denom).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            let pa = CORNERS_F[a];
+                            let pb = CORNERS_F[b];
+                            sum[0] += pa[0] + (pb[0] - pa[0]) * t;
+                            sum[1] += pa[1] + (pb[1] - pa[1]) * t;
+                            sum[2] += pa[2] + (pb[2] - pa[2]) * t;
+                            crossings += 1;
+                        }
+                    }
+                    if crossings == 0 {
+                        continue;
+                    }
+
+                    let inv = 1.0 / (crossings as f32);
+                    let lx = (sum[0] * inv).clamp(0.0, 1.0);
+                    let ly = (sum[1] * inv).clamp(0.0, 1.0);
+                    let lz = (sum[2] * inv).clamp(0.0, 1.0);
+
+                    let wx = origin_x + (cx as f32 + lx) * cs;
+                    let wy = origin_y + (cy as f32 + ly) * vy;
+                    let wz = origin_z + (cz as f32 + lz) * cs;
+
+                    // Trilinear analytical ∇SDF normal.
+                    let mut n = [0.0_f32; 3];
+                    for &[ox, oy, oz] in &CORNERS {
+                        let w_x = if ox == 0 { 1.0 - lx } else { lx };
+                        let w_y = if oy == 0 { 1.0 - ly } else { ly };
+                        let w_z = if oz == 0 { 1.0 - lz } else { lz };
+                        let weight = w_x * w_y * w_z;
+                        let g = grid_grad(cx + ox, cy + oy, cz + oz);
+                        n[0] += g[0] * weight;
+                        n[1] += g[1] * weight;
+                        n[2] += g[2] * weight;
+                    }
+                    let n_len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    let normal = if n_len > 1e-6 && n_len.is_finite() {
+                        [n[0] / n_len, n[1] / n_len, n[2] / n_len]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+
+                    let (depth, velocity) = self.sample_water_attributes(wx, wy, wz, thresh);
+                    if let Ok(vid) = u32::try_from(out.vertices.len()) {
+                        out.vertices.push(WaterMeshVertex {
+                            position: [wx, wy, wz],
+                            normal,
+                            velocity,
+                            depth,
+                        });
+                        cell_to_vert[col_base + cy] = vid;
+                    }
+                }
+            }
+        }
+
+        if out.vertices.is_empty() {
+            return out;
+        }
+
+        // 4. Surface Nets Pass 2: Emit closed, outward-wound quads across crossing edges.
+        let lookup = |cx: usize, cy: usize, cz: usize| -> u32 {
+            cell_to_vert[(cz * cx_count + cx) * cy_count + cy]
+        };
+        let mut emit_quad = |ids: [u32; 4], flip: bool| {
+            if ids[0] == NO_VERT || ids[1] == NO_VERT || ids[2] == NO_VERT || ids[3] == NO_VERT {
+                return;
+            }
+            let q = if flip {
+                [ids[0], ids[3], ids[2], ids[1]]
+            } else {
+                ids
+            };
+            out.indices
+                .extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+        };
+
+        // X-aligned edges
+        for z in 1..(nz - 1) {
+            for x in 0..(nx - 1) {
+                for y in 1..(ny - 1) {
+                    let d0 = sample_grid(x, y, z);
+                    let d1 = sample_grid(x + 1, y, z);
+                    if (d0 < 0.0) != (d1 < 0.0) {
+                        emit_quad(
+                            [
+                                lookup(x, y - 1, z - 1),
+                                lookup(x, y, z - 1),
+                                lookup(x, y, z),
+                                lookup(x, y - 1, z),
+                            ],
+                            d0 >= 0.0,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Y-aligned edges
+        for z in 1..(nz - 1) {
+            for x in 1..(nx - 1) {
+                for y in 0..(ny - 1) {
+                    let d0 = sample_grid(x, y, z);
+                    let d1 = sample_grid(x, y + 1, z);
+                    if (d0 < 0.0) != (d1 < 0.0) {
+                        emit_quad(
+                            [
+                                lookup(x - 1, y, z - 1),
+                                lookup(x - 1, y, z),
+                                lookup(x, y, z),
+                                lookup(x, y, z - 1),
+                            ],
+                            d0 >= 0.0,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Z-aligned edges
+        for z in 0..(nz - 1) {
+            for x in 1..(nx - 1) {
+                for y in 1..(ny - 1) {
+                    let d0 = sample_grid(x, y, z);
+                    let d1 = sample_grid(x, y, z + 1);
+                    if (d0 < 0.0) != (d1 < 0.0) {
+                        emit_quad(
+                            [
+                                lookup(x - 1, y - 1, z),
+                                lookup(x, y - 1, z),
+                                lookup(x, y, z),
+                                lookup(x - 1, y, z),
+                            ],
+                            d0 >= 0.0,
+                        );
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    #[inline]
+    fn column_water_sdf(
+        &self,
+        idx_opt: Option<usize>,
+        wy: f32,
+        thresh: f32,
+        min_slab: f32,
+        band: f32,
+    ) -> f32 {
+        let Some(idx) = idx_opt else {
+            return band;
+        };
+        let mut best = band;
+        if self.depth[idx] >= thresh {
+            let top = self.terrain_height[idx] + self.depth[idx];
+            let bot = self.terrain_height[idx].min(top - min_slab);
+            let d = (bot - wy).max(wy - top);
+            best = best.min(d);
+        }
+        if self.cave_floor[idx].is_finite() && self.cave_depth[idx] >= thresh {
+            let top = self.cave_floor[idx] + self.cave_depth[idx];
+            let bot = self.cave_floor[idx].min(top - min_slab);
+            let d = (bot - wy).max(wy - top);
+            best = best.min(d);
+        }
+        best.clamp(-band, band)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn sample_water_attributes(&self, wx: f32, wy: f32, wz: f32, thresh: f32) -> (f32, [f32; 2]) {
+        let cx = (wx / self.cell_size).floor() as i32;
+        let cz = (wz / self.cell_size).floor() as i32;
+        if let Some(idx) = self.index_of(cx, cz) {
+            let has_surf = self.depth[idx] >= thresh;
+            let has_cave = self.cave_floor[idx].is_finite() && self.cave_depth[idx] >= thresh;
+            if has_surf && has_cave {
+                let surf_dist = (self.terrain_height[idx] + self.depth[idx] - wy).abs();
+                let cave_dist = (self.cave_floor[idx] + self.cave_depth[idx] - wy).abs();
+                if cave_dist < surf_dist {
+                    return (self.cave_depth[idx], [0.0, 0.0]);
+                }
+                return (self.depth[idx], self.velocity[idx]);
+            }
+            if has_surf {
+                return (self.depth[idx], self.velocity[idx]);
+            }
+            if has_cave {
+                return (self.cave_depth[idx], [0.0, 0.0]);
+            }
+        }
+        (thresh, [0.0, 0.0])
+    }
+
     #[inline]
     #[allow(clippy::cast_sign_loss)]
     fn index_of(&self, cx: i32, cz: i32) -> Option<usize> {
@@ -1476,5 +1926,44 @@ mod tests {
         assert!(report.cave_volume > 1.0, "expected aquifer to flood cavern");
         assert!(water.cave_depth_at(8, 8) > 0.3);
         assert!(water.sample(8.5, 4.2, 8.5) > 0.9);
+    }
+
+    #[test]
+    fn water_extract_mesh_emits_surface_and_flooded_cave_quads() {
+        let mut world = make_flat_world(16, 1.0, 12.0);
+        for z in 6..10 {
+            for x in 6..10 {
+                let _ = world.column_mut(x, z).carve_range(4.0, 8.0);
+            }
+        }
+        let mut water = WaterField::from_world_chunks(&world);
+        water.add_water(2, 2, 0.8);
+        water.add_cave_water(8, 8, 1.5);
+        let _ = water.step(&world, 0.05, WaterSimConfig::default());
+
+        let mesh = water.extract_mesh(0.05);
+        assert!(!mesh.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+
+        let has_surface = mesh
+            .vertices
+            .iter()
+            .any(|v| v.position[1] > 12.0 && v.normal[1] > 0.7 && v.depth >= 0.05);
+        let has_cave = mesh
+            .vertices
+            .iter()
+            .any(|v| v.position[1] > 4.0 && v.position[1] < 8.0 && v.normal[1] > 0.7);
+        let has_bottom = mesh.vertices.iter().any(|v| v.normal[1] < -0.7);
+        let has_sides = mesh
+            .vertices
+            .iter()
+            .any(|v| v.normal[0].abs() > 0.5 || v.normal[2].abs() > 0.5);
+        assert!(has_surface, "expected surface pool vertices in water mesh");
+        assert!(
+            has_cave,
+            "expected underground cave pool vertices in water mesh"
+        );
+        assert!(has_bottom, "expected 3D water volume bottom faces");
+        assert!(has_sides, "expected 3D water volume side walls");
     }
 }

@@ -15,13 +15,11 @@ use std::path::PathBuf;
 use terrasculpt_core::material::presets;
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialId,
-    MaterialRegistry, MeshBuffer, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture,
-    step_mechanics_with_moisture,
+    MaterialRegistry, MeshBuffer, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterField,
+    WaterMeshBuffer, WaterSimConfig, WaterTableMoisture, step_mechanics_with_moisture,
 };
 
 const WATER_LEVEL: f32 = 10.5;
-const WATER_MIN: f32 = 0.05;
-const WATER_MAX: f32 = 31.95;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RenderMode {
@@ -219,9 +217,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&out_dir)?;
     let world = build_showcase_world();
     let mesh = extract_full_mesh(&world);
+    let (water_field, water_mesh) = simulate_showcase_water(&world);
 
     if preset_filter.as_deref() == Some("custom") {
-        let rgb = render_scene(&mesh, width, height, custom, mode);
+        let rgb = render_scene(
+            &mesh,
+            &water_field,
+            &water_mesh,
+            width,
+            height,
+            custom,
+            mode,
+        );
         let png = encode_png_rgb(width, height, &rgb);
         let path = out_dir.join("custom.png");
         fs::write(&path, &png)?;
@@ -238,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tile_h = height / 3;
         let tiles: Vec<Vec<u8>> = PRESETS
             .iter()
-            .map(|&p| render_scene(&mesh, tile_w, tile_h, p, mode))
+            .map(|&p| render_scene(&mesh, &water_field, &water_mesh, tile_w, tile_h, p, mode))
             .collect();
         let (sheet_w, sheet_h, sheet_rgb) = compose_contact_sheet(&tiles, tile_w, tile_h, 3, 3, 3);
         let png = encode_png_rgb(sheet_w, sheet_h, &sheet_rgb);
@@ -266,7 +273,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if contact_sheet && preset_filter.is_none() {
             continue;
         }
-        let rgb = render_scene(&mesh, width, height, *preset, mode);
+        let rgb = render_scene(
+            &mesh,
+            &water_field,
+            &water_mesh,
+            width,
+            height,
+            *preset,
+            mode,
+        );
         let png = encode_png_rgb(width, height, &rgb);
         let path = out_dir.join(format!("{}.png", preset.name));
         fs::write(&path, &png)?;
@@ -450,6 +465,43 @@ fn material_rgb(id: MaterialId) -> [f32; 3] {
     }
 }
 
+fn simulate_showcase_water(world: &TerrainWorld) -> (WaterField, WaterMeshBuffer) {
+    let mut water = WaterField::from_world_chunks(world);
+    water.set_aquifer_level(WATER_LEVEL);
+    // Let subsurface aquifer seepage fill the deep underground cavern up to ~y = 10.2 m
+    // while a strong mountain spring fills the excavated quarry basin (~2.5 m deep).
+    let cfg = WaterSimConfig {
+        infiltration_rate: 0.03,
+        spring_emergence_rate: 4.5,
+        aquifer_porosity: 0.65,
+        ..WaterSimConfig::hydrological()
+    };
+    for step in 0..140 {
+        if step < 110 {
+            water.add_spring(world, 21.0, 21.5, 2.5, 2.8, 0.08);
+        }
+        let _ = water.step(world, 0.08, cfg);
+    }
+    let mesh = water.extract_mesh(0.025);
+    (water, mesh)
+}
+
+fn water_vertex_rgb(depth: f32, velocity: [f32; 2]) -> [f32; 3] {
+    let depth_t = (depth / 2.8).clamp(0.0, 1.0);
+    let speed = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt();
+    let foam = ((speed - 0.35) * 0.45).clamp(0.0, 0.45);
+    let base = [
+        0.16 + (0.04 - 0.16) * depth_t,
+        0.76 + (0.34 - 0.76) * depth_t,
+        0.92 + (0.72 - 0.92) * depth_t,
+    ];
+    [
+        base[0] + (0.94 - base[0]) * foam,
+        base[1] + (0.98 - base[1]) * foam,
+        base[2] + (1.00 - base[2]) * foam,
+    ]
+}
+
 #[derive(Clone, Copy)]
 struct ShadeVert {
     pos: [f32; 3],
@@ -458,9 +510,16 @@ struct ShadeVert {
     clip: [f32; 4],
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines
+)]
 fn render_scene(
     mesh: &MeshBuffer,
+    water_field: &WaterField,
+    water_mesh: &WaterMeshBuffer,
     width: usize,
     height: usize,
     preset: CameraPreset,
@@ -518,24 +577,24 @@ fn render_scene(
         );
     }
 
-    // Composite translucent water-table plane at y = WATER_LEVEL (skip in normals mode).
-    if mode != RenderMode::Normals {
-        let water_col = [0.18, 0.62, 0.85];
-        let w_corners = [
-            [WATER_MIN, WATER_LEVEL, WATER_MIN],
-            [WATER_MAX, WATER_LEVEL, WATER_MIN],
-            [WATER_MAX, WATER_LEVEL, WATER_MAX],
-            [WATER_MIN, WATER_LEVEL, WATER_MAX],
-        ];
-        let wv: [ShadeVert; 4] = w_corners.map(|p| ShadeVert {
-            pos: p,
-            norm: [0.0, 1.0, 0.0],
-            col: water_col,
-            clip: transform_point(mvp, p),
-        });
-        for tri in [[0, 1, 2], [0, 2, 3]] {
+    // Composite physically simulated 3D volumetric water mesh.
+    if mode != RenderMode::Normals && !water_mesh.is_empty() {
+        let w_proj: Vec<ShadeVert> = water_mesh
+            .vertices
+            .iter()
+            .map(|v| ShadeVert {
+                pos: v.position,
+                norm: v.normal,
+                col: water_vertex_rgb(v.depth, v.velocity),
+                clip: transform_point(mvp, v.position),
+            })
+            .collect();
+        for tri in water_mesh.indices.as_chunks::<3>().0 {
+            let v0 = w_proj[tri[0] as usize];
+            let v1 = w_proj[tri[1] as usize];
+            let v2 = w_proj[tri[2] as usize];
             rasterize_triangle(
-                [wv[tri[0]], wv[tri[1]], wv[tri[2]]],
+                [v0, v1, v2],
                 width,
                 height,
                 preset,
@@ -545,6 +604,66 @@ fn render_scene(
                 &mut color_buf,
                 &mut depth_buf,
             );
+        }
+
+        // If a Z cutaway slice intersects the water volume, cap the cross-section
+        // at z = clip_z - 0.01 so the full 3D water depth from floor to surface is visible.
+        if preset.clip_z < 32.0 {
+            let cs = water_field.cell_size();
+            let z_cap = preset.clip_z - 0.01;
+            let cz = (z_cap / cs).floor() as i32;
+            let (ox, _) = water_field.origin();
+            let (w_cols, _) = water_field.dims();
+            for lx in 0..w_cols {
+                let cx = ox + lx as i32;
+                let x0 = cx as f32 * cs;
+                let x1 = x0 + cs;
+                if x0 > preset.clip_x {
+                    continue;
+                }
+                let spans = [
+                    water_field
+                        .water_surface_y(cx, cz)
+                        .map(|top| (top - water_field.depth_at(cx, cz), top)),
+                    water_field
+                        .cave_water_surface_y(cx, cz)
+                        .map(|top| (top - water_field.cave_depth_at(cx, cz), top)),
+                ];
+                for span in spans.into_iter().flatten() {
+                    let (y_bot, y_top) = span;
+                    let d = y_top - y_bot;
+                    if d < 0.05 {
+                        continue;
+                    }
+                    let top_col = water_vertex_rgb(d * 0.4, [0.0, 0.0]);
+                    let bot_col = water_vertex_rgb(d * 1.4, [0.0, 0.0]);
+                    let pts = [
+                        ([x0, y_bot, z_cap], bot_col),
+                        ([x1, y_bot, z_cap], bot_col),
+                        ([x1, y_top, z_cap], top_col),
+                        ([x0, y_top, z_cap], top_col),
+                    ];
+                    let cap_v: [ShadeVert; 4] = pts.map(|(p, col)| ShadeVert {
+                        pos: p,
+                        norm: [0.0, 0.0, 1.0],
+                        col,
+                        clip: transform_point(mvp, p),
+                    });
+                    for tri in [[0, 1, 2], [0, 2, 3]] {
+                        rasterize_triangle(
+                            [cap_v[tri[0]], cap_v[tri[1]], cap_v[tri[2]]],
+                            width,
+                            height,
+                            preset,
+                            eye,
+                            true,
+                            mode,
+                            &mut color_buf,
+                            &mut depth_buf,
+                        );
+                    }
+                }
+            }
         }
     }
 
