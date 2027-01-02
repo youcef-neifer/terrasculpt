@@ -70,9 +70,8 @@ const CUBE_EDGES: [[usize; 2]; 12] = [
 struct SnVertex {
     position: [f32; 3],
     normal: [f32; 3],
-    material: MaterialId,
-    blend_material: MaterialId,
-    blend_weight: f32,
+    splat_materials: [MaterialId; 4],
+    splat_weights: [f32; 4],
 }
 
 /// Extracts a smooth 3D Surface Nets isosurface mesh for `coord` at `lod` using
@@ -165,16 +164,15 @@ pub fn extract_chunk_surface_nets_with_scratch<S: MeshSink + ?Sized>(
                 let wz = origin.z + (cz as f32 + lz) * vs;
 
                 let normal = trilinear_cell_gradient(scratch, cx, cy, cz, lx, ly, lz);
-                let (material, blend_material, blend_weight) =
+                let (splat_materials, splat_weights) =
                     sample_smooth_surface_material(world, wx, wy, wz);
 
                 if let Ok(vid) = u32::try_from(verts.len()) {
                     verts.push(SnVertex {
                         position: [wx, wy, wz],
                         normal,
-                        material,
-                        blend_material,
-                        blend_weight,
+                        splat_materials,
+                        splat_weights,
                     });
                     cell_to_vert[col_base + cy] = vid;
                 }
@@ -312,23 +310,19 @@ fn emit_sn_quad<S: MeshSink + ?Sized>(ids: [u32; 4], flip: bool, verts: &[SnVert
     ];
     let positions = [v[0].position, v[1].position, v[2].position, v[3].position];
     let normals = [v[0].normal, v[1].normal, v[2].normal, v[3].normal];
-
-    let quad_mat = dominant_material([v[0].material, v[1].material, v[2].material, v[3].material]);
-    let mut blend_materials = [quad_mat; 4];
-    let mut blend_weights = [0.0_f32; 4];
-    for i in 0..4 {
-        if v[i].material == quad_mat {
-            blend_materials[i] = v[i].blend_material;
-            blend_weights[i] = v[i].blend_weight;
-        } else if v[i].blend_material == quad_mat {
-            blend_materials[i] = v[i].material;
-            blend_weights[i] = (1.0 - v[i].blend_weight).clamp(0.0, 1.0);
-        } else {
-            blend_materials[i] = v[i].material;
-            blend_weights[i] = 1.0;
-        }
-    }
-    sink.push_blended_quad(positions, normals, quad_mat, blend_materials, blend_weights);
+    let splat_materials = [
+        v[0].splat_materials,
+        v[1].splat_materials,
+        v[2].splat_materials,
+        v[3].splat_materials,
+    ];
+    let splat_weights = [
+        v[0].splat_weights,
+        v[1].splat_weights,
+        v[2].splat_weights,
+        v[3].splat_weights,
+    ];
+    sink.push_splat_quad(positions, normals, splat_materials, splat_weights);
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
@@ -337,7 +331,7 @@ fn sample_smooth_surface_material(
     wx: f32,
     wy: f32,
     wz: f32,
-) -> (MaterialId, MaterialId, f32) {
+) -> ([MaterialId; 4], [f32; 4]) {
     let cs = world.cell_size();
     let fx = wx / cs - 0.5;
     let fz = wz / cs - 0.5;
@@ -425,46 +419,31 @@ fn sample_smooth_surface_material(
 
     if count == 0 {
         let fallback = sample_sdf_material(world, wx, wy, wz).unwrap_or(presets::GRANITE);
-        return (fallback, fallback, 0.0);
+        return ([fallback; 4], [1.0, 0.0, 0.0, 0.0]);
     }
 
-    // Pick top 2 materials by accumulated weight.
-    let mut top1 = (accum[0].0, accum[0].1);
-    let mut top2 = (accum[0].0, 0.0_f32);
-    for &(mat, w) in &accum[1..count] {
-        if w > top1.1 {
-            top2 = top1;
-            top1 = (mat, w);
-        } else if w > top2.1 {
-            top2 = (mat, w);
+    // Sort accumulated materials descending by weight and normalize top 4 channels.
+    accum[..count].sort_by(|a, b| b.1.total_cmp(&a.1));
+    let k = count.min(4);
+    let primary = accum[0].0;
+    let mut mats = [primary; 4];
+    let mut ws = [0.0_f32; 4];
+    let mut sum = 0.0_f32;
+    for i in 0..k {
+        if accum[i].1 > 1e-5 {
+            mats[i] = accum[i].0;
+            ws[i] = accum[i].1;
+            sum += accum[i].1;
         }
     }
-
-    let total = top1.1 + top2.1;
-    if top2.1 > 1e-4 && total > 1e-5 && top2.0 != top1.0 {
-        (top1.0, top2.0, (top2.1 / total).clamp(0.0, 0.5))
+    if sum > 1e-6 {
+        for w in &mut ws {
+            *w /= sum;
+        }
     } else {
-        (top1.0, top1.0, 0.0)
+        ws = [1.0, 0.0, 0.0, 0.0];
     }
-}
-
-#[inline]
-fn dominant_material(mats: [MaterialId; 4]) -> MaterialId {
-    let mut best = mats[0];
-    let mut best_count = 0u8;
-    for &candidate in &mats {
-        let mut count = 0u8;
-        for &m in &mats {
-            if m == candidate {
-                count += 1;
-            }
-        }
-        if count > best_count {
-            best_count = count;
-            best = candidate;
-        }
-    }
-    best
+    (mats, ws)
 }
 
 #[cfg(test)]
@@ -689,5 +668,84 @@ mod tests {
         let has_clay = mesh.vertices.iter().any(|v| v.material == presets::CLAY);
         let has_topsoil = mesh.vertices.iter().any(|v| v.material == presets::TOPSOIL);
         assert!(has_granite && has_clay && has_topsoil);
+    }
+
+    #[test]
+    fn surface_nets_four_way_splat_weights_preserve_multi_material_junctions() {
+        let mut world = TerrainWorld::new(0.5, crate::MaterialRegistry::with_earth_presets());
+        for z in 0..16 {
+            for x in 0..16 {
+                #[allow(clippy::cast_precision_loss)]
+                let slope = (x as f32 - 8.0) * 0.18 + (z as f32 - 8.0) * 0.15;
+                let top_mat = if x >= 8 {
+                    presets::SAND
+                } else {
+                    presets::TOPSOIL
+                };
+                let mid_mat = if z >= 8 {
+                    presets::LIMESTONE
+                } else {
+                    presets::CLAY
+                };
+                let col = world.column_mut(x, z);
+                col.insert_material(0.0, 5.0 + slope, mid_mat);
+                col.insert_material(5.0 + slope, 5.35 + slope, top_mat);
+            }
+        }
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::surface_nets(),
+        );
+        assert!(!mesh.is_empty());
+
+        for v in &mesh.vertices {
+            let sum: f32 = v.splat_weights.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-4,
+                "expected 4-way splat weights to sum to 1.0, got {sum}"
+            );
+            assert!(
+                v.splat_weights[0] >= v.splat_weights[1] - 1e-5
+                    && v.splat_weights[1] >= v.splat_weights[2] - 1e-5
+                    && v.splat_weights[2] >= v.splat_weights[3] - 1e-5,
+                "expected splat weights sorted descending, got {:?}",
+                v.splat_weights
+            );
+        }
+
+        let has_three_plus = mesh.vertices.iter().any(|v| v.splat_weights[2] > 0.02);
+        assert!(
+            has_three_plus,
+            "expected multi-strata junction to produce vertices with >= 3 active splat channels"
+        );
+    }
+
+    #[test]
+    fn crisp_cut_boundary_mode_keeps_flat_top_edge_unbeveled() {
+        let world = make_flat_world(16, 0.5, 6.0);
+        let open_cfg = SdfConfig::default().with_boundary_mode(crate::SdfBoundaryMode::OpenAir);
+        let crisp_cfg = SdfConfig::default().with_boundary_mode(crate::SdfBoundaryMode::CrispCut);
+
+        // Just inside the world border (x = 0.05) and just below the top plane (y = 5.85),
+        // CrispCut stays strictly solid (d < 0) while OpenAir rounds into air (d > 0).
+        let d_open = crate::sample_sdf(&world, 0.05, 5.85, 4.0, open_cfg);
+        let d_crisp = crate::sample_sdf(&world, 0.05, 5.85, 4.0, crisp_cfg);
+        assert!(
+            d_crisp < 0.0 && d_open > d_crisp,
+            "expected CrispCut ({d_crisp:.3}) to stay solid right to the edge vs OpenAir ({d_open:.3})"
+        );
+
+        let mut scratch = ChunkSdfGrid::new();
+        let mut mesh = MeshBuffer::new();
+        extract_chunk_surface_nets_with_scratch(
+            &world,
+            ChunkCoord::new(0, 0),
+            0,
+            crisp_cfg,
+            &mut scratch,
+            &mut mesh,
+        );
+        assert!(!mesh.is_empty());
     }
 }
