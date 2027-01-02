@@ -166,6 +166,139 @@ size_t terrasculpt_mesh_index_count(const TsMeshBuffer *mesh);
 const uint32_t *terrasculpt_mesh_indices(const TsMeshBuffer *mesh);
 void terrasculpt_mesh_free(TsMeshBuffer *mesh);
 
+/* Coupled hydrology & 3D volumetric water */
+typedef struct TsWaterField TsWaterField;
+typedef struct TsWaterMeshBuffer TsWaterMeshBuffer;
+typedef struct TsHydraulicErosionField TsHydraulicErosionField;
+
+typedef struct TsWaterSimConfig {
+    float gravity;
+    float pipe_area;
+    float pipe_length;
+    float damping;
+    float evaporation_rate;
+    bool open_boundaries;
+    float infiltration_rate;
+    float seepage_diffusivity;
+    float spring_emergence_rate;
+    float aquifer_porosity;
+    float capillary_height;
+    bool cave_drainage;
+} TsWaterSimConfig;
+
+typedef struct TsWaterStepReport {
+    float total_volume;
+    float max_depth;
+    float max_speed;
+    float evaporated_volume;
+    float drained_volume;
+    float infiltrated_volume;
+    float emerged_volume;
+    float aquifer_volume;
+    float cave_volume;
+    float cave_inflow_volume;
+} TsWaterStepReport;
+
+typedef struct TsWaterMeshVertex {
+    float position[3];
+    float normal[3];
+    float velocity[2];
+    float depth;
+} TsWaterMeshVertex;
+
+typedef struct TsHydraulicErosionConfig {
+    float sediment_capacity;
+    float min_slope;
+    float depth_scale;
+    float max_erosion_per_step;
+    float max_transport_fraction;
+    bool use_moisture;
+} TsHydraulicErosionConfig;
+
+typedef struct TsHydraulicErosionReport {
+    float eroded_volume;
+    float deposited_volume;
+    float suspended_volume;
+    float drained_sediment_volume;
+    size_t modified_columns;
+} TsHydraulicErosionReport;
+
+typedef struct TsDropletErosionConfig {
+    float inertia;
+    float sediment_capacity;
+    float min_slope;
+    float erode_speed;
+    float deposit_speed;
+    float evaporate_speed;
+    float gravity;
+    float initial_water;
+    float initial_speed;
+    uint32_t max_lifetime;
+    int32_t erode_radius;
+    uint64_t seed;
+} TsDropletErosionConfig;
+
+typedef struct TsDropletErosionReport {
+    size_t droplets_simulated;
+    size_t total_steps;
+    float eroded_volume;
+    float deposited_volume;
+    size_t column_writes;
+} TsDropletErosionReport;
+
+TsWaterSimConfig terrasculpt_water_sim_config_hydrological(void);
+TsWaterField *terrasculpt_water_field_from_world(const TsWorld *world);
+void terrasculpt_water_field_free(TsWaterField *field);
+void terrasculpt_water_field_set_aquifer_level(TsWaterField *field, float water_level);
+void terrasculpt_water_field_add_rain(
+    TsWaterField *field,
+    const TsWorld *world,
+    float amount_m);
+void terrasculpt_water_field_add_spring(
+    TsWaterField *field,
+    const TsWorld *world,
+    float center_x,
+    float center_z,
+    float radius,
+    float rate_m_per_sec,
+    float dt);
+TsWaterStepReport terrasculpt_water_field_step(
+    TsWaterField *field,
+    const TsWorld *world,
+    float dt,
+    TsWaterSimConfig config);
+float terrasculpt_water_field_depth_at(const TsWaterField *field, int32_t cx, int32_t cz);
+float terrasculpt_water_field_cave_depth_at(const TsWaterField *field, int32_t cx, int32_t cz);
+
+TsWaterMeshBuffer *terrasculpt_water_field_extract_mesh(
+    const TsWaterField *field,
+    float min_depth);
+size_t terrasculpt_water_mesh_vertex_count(const TsWaterMeshBuffer *mesh);
+const TsWaterMeshVertex *terrasculpt_water_mesh_vertices(const TsWaterMeshBuffer *mesh);
+size_t terrasculpt_water_mesh_index_count(const TsWaterMeshBuffer *mesh);
+const uint32_t *terrasculpt_water_mesh_indices(const TsWaterMeshBuffer *mesh);
+void terrasculpt_water_mesh_free(TsWaterMeshBuffer *mesh);
+
+/* Hydraulic & interactive droplet erosion */
+TsHydraulicErosionConfig terrasculpt_hydraulic_erosion_config_default(void);
+TsHydraulicErosionField *terrasculpt_erosion_field_aligned_to(const TsWaterField *water);
+void terrasculpt_erosion_field_free(TsHydraulicErosionField *erosion);
+TsHydraulicErosionReport terrasculpt_erosion_field_step(
+    TsHydraulicErosionField *erosion,
+    TsWorld *world,
+    const TsWaterField *water,
+    float dt,
+    TsHydraulicErosionConfig config);
+
+TsDropletErosionConfig terrasculpt_droplet_erosion_config_default(void);
+TsDropletErosionReport terrasculpt_world_erode_droplets(
+    TsWorld *world,
+    float center_x,
+    float center_z,
+    float spawn_radius,
+    size_t droplet_count,
+    TsDropletErosionConfig config);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
