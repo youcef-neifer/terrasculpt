@@ -18,7 +18,10 @@ pub mod water;
 pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
-pub use erosion::{HydraulicErosionConfig, HydraulicErosionField, HydraulicErosionReport};
+pub use erosion::{
+    DropletErosionConfig, DropletErosionReport, HydraulicErosionConfig, HydraulicErosionField,
+    HydraulicErosionReport, erode_droplets, erode_droplets_with_moisture,
+};
 pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
 pub use math::{Vec3, fbm_2d, value_noise_2d};
 pub use mechanics::{
