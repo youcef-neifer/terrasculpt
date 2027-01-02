@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialRegistry,
-    MeshBuffer, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture, fbm_2d, presets,
-    step_mechanics_with_moisture,
+    MeshBuffer, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterField, WaterMeshBuffer,
+    WaterSimConfig, WaterTableMoisture, fbm_2d, presets, step_mechanics_with_moisture,
 };
 
 struct MaterialStyle {
@@ -67,6 +67,7 @@ fn main() {
 
     let (world, stats) = build_showcase_world();
     let mesh = extract_all_chunks(&world);
+    let water_mesh = simulate_showcase_water(&world, stats.water_level);
 
     let obj_path = out_dir.join("terrasculpt_showcase.obj");
     let mtl_path = out_dir.join("terrasculpt_showcase.mtl");
@@ -74,14 +75,15 @@ fn main() {
 
     write_mtl(&mtl_path);
     write_obj(&obj_path, "terrasculpt_showcase.mtl", &mesh);
-    write_html_viewer(&html_path, &mesh, &stats);
+    write_html_viewer(&html_path, &mesh, &water_mesh, &stats);
 
     println!("TerraSculpt showcase exported to {}:", out_dir.display());
     println!(
-        "  - {} ({} vertices, {} triangles)",
+        "  - {} ({} vertices, {} triangles; {} water triangles)",
         obj_path.display(),
         mesh.vertices.len(),
-        mesh.triangle_count()
+        mesh.triangle_count(),
+        water_mesh.triangle_count(),
     );
     println!("  - {}", mtl_path.display());
     println!("  - {}", html_path.display());
@@ -317,8 +319,45 @@ fn write_obj(path: &Path, mtl_filename: &str, mesh: &MeshBuffer) {
     fs::write(path, out).expect("failed to write OBJ file");
 }
 
+fn simulate_showcase_water(world: &TerrainWorld, water_level: f32) -> WaterMeshBuffer {
+    let mut water = WaterField::from_world_chunks(world);
+    water.set_aquifer_level(water_level);
+    let cfg = WaterSimConfig {
+        infiltration_rate: 0.06,
+        ..WaterSimConfig::hydrological()
+    };
+    for step in 0..100 {
+        if step < 75 {
+            water.add_spring(world, 21.0, 21.5, 2.2, 1.8, 0.08);
+        }
+        let _ = water.step(world, 0.08, cfg);
+    }
+    water.extract_mesh(0.025)
+}
+
+fn water_vertex_rgb(depth: f32, velocity: [f32; 2]) -> [f32; 3] {
+    let depth_t = (depth / 2.2).clamp(0.0, 1.0);
+    let speed = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt();
+    let foam = ((speed - 0.35) * 0.45).clamp(0.0, 0.45);
+    let base = [
+        0.24 + (0.08 - 0.24) * depth_t,
+        0.78 + (0.38 - 0.78) * depth_t,
+        0.88 + (0.68 - 0.88) * depth_t,
+    ];
+    [
+        base[0] + (0.92 - base[0]) * foam,
+        base[1] + (0.97 - base[1]) * foam,
+        base[2] + (1.00 - base[2]) * foam,
+    ]
+}
+
 #[allow(clippy::too_many_lines)]
-fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
+fn write_html_viewer(
+    path: &Path,
+    mesh: &MeshBuffer,
+    water_mesh: &WaterMeshBuffer,
+    stats: &ShowcaseStats,
+) {
     // Pack flat vertex attributes: [x, y, z, nx, ny, nz, r, g, b] per vertex.
     let mut vdata = String::with_capacity(mesh.vertices.len() * 42);
     for (i, v) in mesh.vertices.iter().enumerate() {
@@ -359,6 +398,35 @@ fn write_html_viewer(path: &Path, mesh: &MeshBuffer, stats: &ShowcaseStats) {
             idata.push(',');
         }
         let _ = write!(idata, "{idx}");
+    }
+
+    let mut wvdata = String::with_capacity(water_mesh.vertices.len() * 42);
+    for (i, v) in water_mesh.vertices.iter().enumerate() {
+        if i > 0 {
+            wvdata.push(',');
+        }
+        let rgb = water_vertex_rgb(v.depth, v.velocity);
+        let _ = write!(
+            wvdata,
+            "{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3}",
+            v.position[0],
+            v.position[1],
+            v.position[2],
+            v.normal[0],
+            v.normal[1],
+            v.normal[2],
+            rgb[0],
+            rgb[1],
+            rgb[2]
+        );
+    }
+
+    let mut widata = String::with_capacity(water_mesh.indices.len() * 6);
+    for (i, &idx) in water_mesh.indices.iter().enumerate() {
+        if i > 0 {
+            widata.push(',');
+        }
+        let _ = write!(widata, "{idx}");
     }
 
     let mut legend_html = String::new();
@@ -716,19 +784,14 @@ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
 gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, IDATA, gl.STATIC_DRAW);
 
 const WATER_Y = {water_level};
-const WATER_MIN = 0.05;
-const WATER_MAX = 31.95;
-const WATER_DATA = new Float32Array([
-  WATER_MIN, WATER_Y, WATER_MIN, 0, 1, 0, 0.18, 0.62, 0.85,
-  WATER_MAX, WATER_Y, WATER_MIN, 0, 1, 0, 0.18, 0.62, 0.85,
-  WATER_MAX, WATER_Y, WATER_MAX, 0, 1, 0, 0.18, 0.62, 0.85,
-  WATER_MIN, WATER_Y, WATER_MIN, 0, 1, 0, 0.18, 0.62, 0.85,
-  WATER_MAX, WATER_Y, WATER_MAX, 0, 1, 0, 0.18, 0.62, 0.85,
-  WATER_MIN, WATER_Y, WATER_MAX, 0, 1, 0, 0.18, 0.62, 0.85,
-]);
+const WVDATA = new Float32Array([{wvdata}]);
+const WIDATA = new Uint32Array([{widata}]);
 const waterVbo = gl.createBuffer();
 gl.bindBuffer(gl.ARRAY_BUFFER, waterVbo);
-gl.bufferData(gl.ARRAY_BUFFER, WATER_DATA, gl.STATIC_DRAW);
+gl.bufferData(gl.ARRAY_BUFFER, WVDATA, gl.STATIC_DRAW);
+const waterIbo = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, waterIbo);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, WIDATA, gl.STATIC_DRAW);
 
 const stride = 9 * 4;
 const aPos = gl.getAttribLocation(prog, 'aPos');
@@ -918,13 +981,14 @@ function draw() {{
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
   gl.drawElements(gl.TRIANGLES, IDATA.length, gl.UNSIGNED_INT, 0);
 
-  if (showWaterEl.checked) {{
+  if (showWaterEl.checked && WIDATA.length > 0) {{
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
-    gl.uniform1f(uAlpha, 0.42);
+    gl.uniform1f(uAlpha, 0.62);
     bindAttribs(waterVbo);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, waterIbo);
+    gl.drawElements(gl.TRIANGLES, WIDATA.length, gl.UNSIGNED_INT, 0);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
   }}
@@ -947,6 +1011,8 @@ resize();
         legend_html = legend_html,
         vdata = vdata,
         idata = idata,
+        wvdata = wvdata,
+        widata = widata,
     );
 
     fs::write(path, html).expect("failed to write HTML viewer");

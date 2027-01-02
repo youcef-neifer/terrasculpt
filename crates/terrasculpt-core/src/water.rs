@@ -117,6 +117,52 @@ pub struct WaterStepReport {
     pub cave_inflow_volume: f32,
 }
 
+/// A single vertex in an extracted water surface mesh.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WaterMeshVertex {
+    /// World-space `[x, y, z]` position on the water surface.
+    pub position: [f32; 3],
+    /// Outward-facing (`+Y`) unit surface normal `[nx, ny, nz]`.
+    pub normal: [f32; 3],
+    /// Horizontal flow discharge velocity `[u, v]` in m/s.
+    pub velocity: [f32; 2],
+    /// Water column depth beneath this vertex in world units.
+    pub depth: f32,
+}
+
+/// Indexed triangle mesh representing simulated surface pools, streams, and
+/// flooded underground cavern pools extracted from a [`WaterField`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WaterMeshBuffer {
+    /// Water surface vertices.
+    pub vertices: Vec<WaterMeshVertex>,
+    /// Counter-clockwise upward-facing triangle indices (`3 * triangle_count`).
+    pub indices: Vec<u32>,
+}
+
+impl WaterMeshBuffer {
+    /// Creates an empty [`WaterMeshBuffer`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if the mesh contains no triangles.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// Returns the number of triangles in the water mesh.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+}
+
 /// Bounded 2D shallow-water virtual-pipe grid, coupled dynamic aquifer, and
 /// underground cave-flooding layer synchronized with [`TerrainWorld`].
 #[derive(Debug, Clone)]
@@ -1037,6 +1083,181 @@ impl WaterField {
         }
     }
 
+    /// Extracts a flow-annotated indexed triangle mesh covering all open-surface
+    /// water cells (`depth >= min_depth`) and flooded underground cavern cells
+    /// (`cave_depth >= min_depth`).
+    #[must_use]
+    pub fn extract_mesh(&self, min_depth: f32) -> WaterMeshBuffer {
+        let mut out = WaterMeshBuffer::new();
+        if self.is_empty() {
+            return out;
+        }
+        let thresh = if min_depth.is_finite() {
+            min_depth.max(1e-5)
+        } else {
+            1e-3
+        };
+
+        // 1. Open surface streams & basins.
+        self.extract_layer_mesh(
+            &self.terrain_height,
+            &self.depth,
+            Some(&self.velocity),
+            thresh,
+            &mut out,
+        );
+
+        // 2. Flooded underground cavern pools.
+        self.extract_layer_mesh(&self.cave_floor, &self.cave_depth, None, thresh, &mut out);
+        out
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
+    fn extract_layer_mesh(
+        &self,
+        beds: &[f32],
+        depths: &[f32],
+        velocities: Option<&[[f32; 2]]>,
+        min_depth: f32,
+        out: &mut WaterMeshBuffer,
+    ) {
+        let w = self.width;
+        let l = self.length;
+        let cs = self.cell_size;
+        let nw = w + 1;
+        let nl = l + 1;
+
+        let mut corner_y = vec![f32::NAN; nw * nl];
+        let mut corner_d = vec![0.0_f32; nw * nl];
+        let mut corner_vel = vec![[0.0_f32; 2]; nw * nl];
+
+        // Compute smooth corner water elevations from incident wet cells.
+        for vz in 0..nl {
+            for vx in 0..nw {
+                let mut sum_y = 0.0_f32;
+                let mut sum_d = 0.0_f32;
+                let mut sum_u = 0.0_f32;
+                let mut sum_v = 0.0_f32;
+                let mut count = 0u32;
+
+                let dz_min = usize::from(vz == 0);
+                let dz_max = usize::from(vz < l);
+                let dx_min = usize::from(vx == 0);
+                let dx_max = usize::from(vx < w);
+
+                for oz in dz_min..=dz_max {
+                    let cz = vz + oz - 1;
+                    for ox in dx_min..=dx_max {
+                        let cx = vx + ox - 1;
+                        let idx = cz * w + cx;
+                        let bed = beds[idx];
+                        let d = depths[idx];
+                        if bed.is_finite() && d >= min_depth {
+                            sum_y += bed + d;
+                            sum_d += d;
+                            if let Some(vels) = velocities {
+                                sum_u += vels[idx][0];
+                                sum_v += vels[idx][1];
+                            }
+                            count += 1;
+                        }
+                    }
+                }
+
+                if count > 0 {
+                    let inv = 1.0 / (count as f32);
+                    let c_idx = vz * nw + vx;
+                    corner_y[c_idx] = sum_y * inv;
+                    corner_d[c_idx] = sum_d * inv;
+                    corner_vel[c_idx] = [sum_u * inv, sum_v * inv];
+                }
+            }
+        }
+
+        let sample_normal = |vx: usize, vz: usize| -> [f32; 3] {
+            let center_y = corner_y[vz * nw + vx];
+            let yl = if vx > 0 && corner_y[vz * nw + (vx - 1)].is_finite() {
+                corner_y[vz * nw + (vx - 1)]
+            } else {
+                center_y
+            };
+            let yr = if vx + 1 < nw && corner_y[vz * nw + (vx + 1)].is_finite() {
+                corner_y[vz * nw + (vx + 1)]
+            } else {
+                center_y
+            };
+            let yb = if vz > 0 && corner_y[(vz - 1) * nw + vx].is_finite() {
+                corner_y[(vz - 1) * nw + vx]
+            } else {
+                center_y
+            };
+            let yf = if vz + 1 < nl && corner_y[(vz + 1) * nw + vx].is_finite() {
+                corner_y[(vz + 1) * nw + vx]
+            } else {
+                center_y
+            };
+            let nx = yl - yr;
+            let ny = 2.0 * cs;
+            let nz = yb - yf;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if len > 1e-6 {
+                [nx / len, ny / len, nz / len]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        };
+
+        // Emit counter-clockwise upward-facing quads for each wet cell.
+        for lz in 0..l {
+            let z0 = (self.origin_z + lz as i32) as f32 * cs;
+            let z1 = z0 + cs;
+            for lx in 0..w {
+                let idx = lz * w + lx;
+                if !beds[idx].is_finite() || depths[idx] < min_depth {
+                    continue;
+                }
+                let x0 = (self.origin_x + lx as i32) as f32 * cs;
+                let x1 = x0 + cs;
+
+                let c00 = lz * nw + lx;
+                let c01 = (lz + 1) * nw + lx;
+                let c11 = (lz + 1) * nw + (lx + 1);
+                let c10 = lz * nw + (lx + 1);
+
+                let Ok(base) = u32::try_from(out.vertices.len()) else {
+                    return;
+                };
+                let corners = [
+                    ([x0, corner_y[c00], z0], sample_normal(lx, lz), c00),
+                    ([x0, corner_y[c01], z1], sample_normal(lx, lz + 1), c01),
+                    ([x1, corner_y[c11], z1], sample_normal(lx + 1, lz + 1), c11),
+                    ([x1, corner_y[c10], z0], sample_normal(lx + 1, lz), c10),
+                ];
+                for (position, normal, c_idx) in corners {
+                    out.vertices.push(WaterMeshVertex {
+                        position,
+                        normal,
+                        velocity: corner_vel[c_idx],
+                        depth: corner_d[c_idx],
+                    });
+                }
+                out.indices.extend_from_slice(&[
+                    base,
+                    base + 1,
+                    base + 2,
+                    base,
+                    base + 2,
+                    base + 3,
+                ]);
+            }
+        }
+    }
+
     #[inline]
     #[allow(clippy::cast_sign_loss)]
     fn index_of(&self, cx: i32, cz: i32) -> Option<usize> {
@@ -1476,5 +1697,37 @@ mod tests {
         assert!(report.cave_volume > 1.0, "expected aquifer to flood cavern");
         assert!(water.cave_depth_at(8, 8) > 0.3);
         assert!(water.sample(8.5, 4.2, 8.5) > 0.9);
+    }
+
+    #[test]
+    fn water_extract_mesh_emits_surface_and_flooded_cave_quads() {
+        let mut world = make_flat_world(16, 1.0, 12.0);
+        for z in 6..10 {
+            for x in 6..10 {
+                let _ = world.column_mut(x, z).carve_range(4.0, 8.0);
+            }
+        }
+        let mut water = WaterField::from_world_chunks(&world);
+        water.add_water(2, 2, 0.8);
+        water.add_cave_water(8, 8, 1.5);
+        let _ = water.step(&world, 0.05, WaterSimConfig::default());
+
+        let mesh = water.extract_mesh(0.05);
+        assert!(!mesh.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+
+        let has_surface = mesh
+            .vertices
+            .iter()
+            .any(|v| v.position[1] > 12.0 && v.normal[1] > 0.8 && v.depth >= 0.05);
+        let has_cave = mesh
+            .vertices
+            .iter()
+            .any(|v| v.position[1] > 4.0 && v.position[1] < 8.0 && v.normal[1] > 0.8);
+        assert!(has_surface, "expected surface pool vertices in water mesh");
+        assert!(
+            has_cave,
+            "expected underground cave pool vertices in water mesh"
+        );
     }
 }
