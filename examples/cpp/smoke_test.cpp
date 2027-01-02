@@ -93,11 +93,35 @@ int main() {
     assert(!sn_mesh.empty());
     assert(sn_mesh.index_count() % 3 == 0);
 
+    // Exercise coupled hydrology, 3D volumetric water meshing, flux erosion, and droplet erosion.
+    terrasculpt::WaterField water(world);
+    terrasculpt::HydraulicErosionField erosion(water);
+    water.set_aquifer_level(10.0f);
+    float eroded_total = 0.0f;
+    for (int step = 0; step < 20; ++step) {
+        water.add_spring(world, 4.5f, 4.5f, 2.2f, 2.5f, 0.1f);
+        const auto wrep = water.step(world, 0.1f);
+        assert(wrep.total_volume > 0.0f);
+        const auto erep = erosion.step(world, water, 0.1f);
+        eroded_total += erep.eroded_volume;
+    }
+    assert(eroded_total > 0.0f);
+
+    const auto water_mesh = water.extract_mesh(0.02f);
+    assert(!water_mesh.empty());
+    assert(water_mesh.index_count() % 3 == 0);
+
+    const auto droplet_rep = world.erode_droplets(4.5f, 4.5f, 3.5f, 100);
+    assert(droplet_rep.droplets_simulated == 100);
+    assert(droplet_rep.eroded_volume > 0.0f);
+
     std::cout << "TerraSculpt C++ smoke test passed: "
               << mesh.vertex_count() << " smooth verts ("
               << (mesh.index_count() / 3) << " tris at LOD0, "
               << (lod1_mesh.index_count() / 3) << " tris at LOD1), "
               << (sn_mesh.index_count() / 3) << " SurfaceNets tris, "
-              << wet_report.collapsed_intervals << " wet clay collapses.\n";
+              << (water_mesh.index_count() / 3) << " 3D water tris, "
+              << wet_report.collapsed_intervals << " wet clay collapses, "
+              << droplet_rep.droplets_simulated << " erosion droplets.\n";
     return 0;
 }
