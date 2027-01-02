@@ -34,7 +34,7 @@ Work is delivered iteratively through small, focused GitHub issues and pull requ
 *Goal: Replace the static flat water plane with a physically coupled, mass-conserving hydrological simulation.*
 
 - [x] **2.1 — Shallow-Water Pipe-Model Grid (`WaterField`)**: Per-column surface water depth `d(x, z)`, outflow flux pipes (`f_L, f_R, f_T, f_B`), velocity field `(u, v)`, rainfall/spring sources, and evaporation—pure CPU and mass-conserving.
-- [ ] **2.2 — Infiltration, Seepage & Dynamic Aquifer**: Surface water infiltrates porous strata (`Sand > Topsoil > Clay > Limestone > Granite`), dynamically driving subsurface moisture and local water-table height; springs emerge where the aquifer intersects carved walls.
+- [x] **2.2 — Infiltration, Seepage & Dynamic Aquifer**: Surface water infiltrates porous strata (`Sand > Topsoil > Clay > Limestone > Granite`), dynamically driving subsurface moisture and local water-table height; springs emerge where the aquifer intersects carved walls.
 - [ ] **2.3 — Sinkhole Drainage & Underground Cave Flooding**: Surface runoff entering sinkholes or cave portals drains into lower interval voids, pooling realistically on cave floors and filling underground caverns.
 - [ ] **2.4 — Water Surface Mesh Extraction & Showcase Integration**: Extract flow-annotated water meshes (streams, surface pools, flooded cavern pools) and refresh `README.md` renders.
 
