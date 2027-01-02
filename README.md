@@ -69,11 +69,16 @@ g++ -std=c++17 -Wall -Wextra -Werror -Iinclude examples/cpp/smoke_test.cpp targe
 # Generate the 64x64 (@ 0.5 m) interactive 3D showcase (.obj/.mtl + mobile-responsive WebGL viewer)
 cargo run --release -p terrasculpt-core --example showcase -- --out-dir target/showcase
 
+# Build the interactive live-sculpting WASM playground (Dig, Elevate, Cave, Erode, Water)
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown -p terrasculpt-wasm
+cargo run --release -p terrasculpt-wasm --example build_playground
+
 # Render headless CPU PNG screenshots and a 3x3 diagnostic contact sheet
 cargo run --release -p terrasculpt-core --example render_png -- --out-dir target/showcase/screenshots --contact-sheet --width 1440 --height 810
 ```
 
-Open `target/showcase/terrasculpt_viewer.html` in a browser (or serve `target/showcase` over HTTP) to inspect the terrain interactively with orbit/zoom controls, X/Z cutaway slice sliders, translucent volumetric water toggle, and procedural triplanar PBR shading toggle.
+Open `target/showcase/terrasculpt_playground.html` in any desktop or mobile browser to interactively **Dig**, **Elevate**, **Carve Caves**, **Droplet Erode**, and **Pour Water** in real time via WebAssembly, or open `target/showcase/terrasculpt_viewer.html` for the static exported showcase.
 
 ## Roadmap & Project Status
 
