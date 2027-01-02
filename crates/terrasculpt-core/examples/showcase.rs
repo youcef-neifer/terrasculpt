@@ -777,45 +777,61 @@ const fsSrc = `
 
   void main() {{
     if (vPos.x > uClipX - 0.002 || vPos.z > uClipZ - 0.002) discard;
-    vec3 n = normalize(vNorm);
+    vec3 baseN = normalize(vNorm);
     vec3 viewDir = normalize(uEye - vPos);
     vec3 sun = normalize(vec3(0.55, 0.82, 0.42));
-    float diff = max(dot(n, sun), 0.0);
-    float hemi = 0.5 + 0.5 * n.y;
+    vec3 halfVec = normalize(sun + viewDir);
 
     if (uAlpha < 0.99) {{
-      float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
+      float fresnel = pow(1.0 - abs(dot(baseN, viewDir)), 3.0);
       float ripple = fbm(vPos.xz * 1.9);
-      vec3 waterCol = mix(vCol * 0.82, vec3(0.55, 0.85, 0.98), fresnel * 0.65 + ripple * 0.18);
-      gl_FragColor = vec4(waterCol, clamp(uAlpha + fresnel * 0.22, 0.0, 0.85));
+      float spec = pow(max(dot(baseN, halfVec), 0.0), 48.0) * 0.65;
+      vec3 waterCol = mix(vCol * 0.80, vec3(0.58, 0.86, 0.98), fresnel * 0.62 + ripple * 0.16) + vec3(spec);
+      gl_FragColor = vec4(clamp(waterCol, 0.0, 1.0), clamp(uAlpha + fresnel * 0.24, 0.0, 0.86));
       return;
     }}
 
+    vec3 n = baseN;
     vec3 albedo = vCol;
     float ao = 1.0;
+    float wet = 0.0;
     if (uDetail > 0.5) {{
-      float macro = triplanarFbm(vPos * 0.85, n);
-      float micro = triplanarFbm(vPos * 3.4, n);
-      float steep = 1.0 - abs(n.y);
+      float macro = triplanarFbm(vPos * 0.85, baseN);
+      float micro = triplanarFbm(vPos * 3.4, baseN);
+      float eps = 0.08;
+      float gx = (triplanarFbm((vPos + vec3(eps, 0.0, 0.0)) * 2.2, baseN) - macro) / eps;
+      float gy = (triplanarFbm((vPos + vec3(0.0, eps, 0.0)) * 2.2, baseN) - macro) / eps;
+      float gz = (triplanarFbm((vPos + vec3(0.0, 0.0, eps)) * 2.2, baseN) - macro) / eps;
+      vec3 grad = vec3(gx, gy, gz);
+      grad -= baseN * dot(grad, baseN);
+      float steep = 1.0 - abs(baseN.y);
+      n = normalize(baseN - grad * (0.04 + 0.05 * steep));
+
       float strata = 0.5 + 0.5 * sin(vPos.y * 4.8 + macro * 2.6);
       float grain = 0.86 + 0.22 * macro + 0.10 * (micro - 0.5);
       grain *= mix(1.0, 0.88 + 0.22 * strata, steep * 0.85);
       albedo *= grain;
       // Dampen earth/rock near and below the groundwater table.
-      float wet = 1.0 - smoothstep(uWaterY - 0.4, uWaterY + 1.1, vPos.y);
-      albedo *= mix(1.0, 0.84, wet);
+      wet = 1.0 - smoothstep(uWaterY - 0.4, uWaterY + 1.1, vPos.y);
+      albedo *= mix(1.0, 0.82, wet);
       // Cavity & underside ambient occlusion.
-      ao = mix(0.78, 1.0, clamp(0.25 + hemi * 0.75, 0.0, 1.0)) * (0.92 + 0.14 * macro);
+      float hemi = 0.5 + 0.5 * n.y;
+      ao = mix(0.76, 1.0, clamp(0.25 + hemi * 0.75, 0.0, 1.0)) * (0.92 + 0.14 * macro);
     }}
 
-    // Warm cave bounce + soft underside fill so cave vaults and cliffs remain legible.
-    vec3 ambient = mix(vec3(0.28, 0.25, 0.22), vec3(0.34, 0.38, 0.44), hemi);
+    float diff = max(dot(n, sun), 0.0);
+    float hemi = 0.5 + 0.5 * n.y;
+    float shininess = mix(14.0, 38.0, wet);
+    float spec = pow(max(dot(n, halfVec), 0.0), shininess) * mix(0.05, 0.22, wet) * uDetail;
+
+    // Warm sun + cool sky bounce + soft underside fill so cave vaults and cliffs remain legible.
+    vec3 ambient = mix(vec3(0.26, 0.24, 0.22), vec3(0.34, 0.39, 0.46), hemi);
     float fill = max(dot(n, normalize(vec3(-0.45, -0.55, -0.45))), 0.0) * 0.24;
     float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 4.0) * max(n.y, 0.0) * 0.10 * uDetail;
-    vec3 color = albedo * (ambient * ao + diff * 0.78 + fill) + vec3(0.45, 0.58, 0.72) * rim;
-    // Subtle height fog / contrast.
+    vec3 sunCol = vec3(1.0, 0.96, 0.88);
+    vec3 color = albedo * (ambient * ao + sunCol * diff * 0.82 + fill) + sunCol * spec + vec3(0.45, 0.58, 0.72) * rim;
     float shade = clamp(0.78 + vPos.y * 0.011, 0.76, 1.12);
-    gl_FragColor = vec4(color * shade, uAlpha);
+    gl_FragColor = vec4(clamp(color * shade, 0.0, 1.0), uAlpha);
   }}
 `;
 
