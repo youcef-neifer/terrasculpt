@@ -56,3 +56,33 @@ Work is delivered iteratively through small, focused GitHub issues and pull requ
 - [x] **4.1 — Showcase Lighting & Surface Fidelity**: Directional shadow mapping, procedural PBR triplanar normal/roughness detail, water flow shading, and refreshed `README.md` renders.
 - [x] **4.2 — CPU & Memory Benchmark Suite (`examples/bench_suite.rs`)**: Reproducible zero-dependency benchmarks comparing TerraSculpt (2.5D + Surface Nets + Water/Erosion) against dense 3D voxel grids in RAM and ms/chunk.
 - [x] **4.3 — C/C++17 FFI Parity & Examples**: Expose `SurfaceNets`, `WaterField`, and Hydraulic Erosion in `terrasculpt.h` / `terrasculpt.hpp` with end-to-end C++17 examples.
+
+---
+
+## Phase 5 — Shared Core Hardening (Game Engine + Earth-Science Foundation)
+
+*Goal: Resolve the shared geometric, hydrological, physical, and persistence limitations that impact both real-time game engines and physically rigorous Earth modeling, while keeping `terrasculpt-core` zero-dependency and CPU-first.*
+
+- [ ] **5.1 (P1) — Indexed Shared-Vertex Surface Nets & Optional Mesh Simplification**: Emit one shared indexed vertex per active dual cell (eliminating 2× per-quad vertex duplication and producing watertight manifold topology), plus optional planar/QEM simplification for flat plateaus and lightweight collision meshes.
+- [ ] **5.2 (P2) — Smooth Sub-Cell Water Shoreline Meshing**: Replace stepped cell-aligned water quads with sub-cell shoreline contouring (Marching Squares / terrain-SDF intersection snapping) and shoreline depth feathering so water meets curved ponds and cave walls cleanly.
+- [ ] **5.3 (P3) — 4-Way Material Blending & Crisp Cross-Section Boundaries**: Upgrade vertex material blending from 2-way to 4-channel normalized weights (`[MaterialId; 4]` + `[f32; 4]`) with sub-cell contact projection to remove sawtooth material rims, and add a crisp world-boundary mode for clean geological cross-sections.
+- [ ] **5.4 (P4) — Pluggable Physics Formula Architecture**: Introduce trait-based physics formula hooks (`SlopeStabilityModel`, `OverhangStabilityModel`, `ErosionTransportModel`, `HydraulicResistanceModel`) so callers can use fast default game models or plug in custom/SI-accurate formulas (convergence-based slumping, Shields critical shear stress threshold, overburden-aware overhang stability).
+- [ ] **5.5 (P5) — Multi-Level Cave Hydrology**: Replace single-slot `cave_floor`/`cave_ceiling` tracking in `WaterField` with per-column air-gap-indexed cave water spans aligned to `ColumnStack`, allowing multi-story caverns and karst tiers to flood independently.
+- [ ] **5.6 (P6) — Latest-Snapshot Persistence, Chunk-Delta Undo/Redo & Dirty AABBs**: Add a compact zero-dependency binary snapshot codec for saving/loading the latest world state, a lightweight Undo/Redo history stack storing **only the modified chunks** per edit step, and `DirtyAabb` change bounds for collider/NavMesh/foliage invalidation.
+
+---
+
+## Phase 6 — Dual-Track Extensibility (Modular Crates / Feature Layers)
+
+*Goal: Serve both game-development studios and Earth-science/geotechnical workflows cleanly on top of `terrasculpt-core` without bloating the core crate.*
+
+### Track A — Game Engine & Authoring Layer
+- [ ] **A.1 — Level-Design Authoring Brushes**: Spline tools (roads, rivers, embankments), heightmap/alpha stamp brushes, and material-only paint brushes.
+- [ ] **A.2 — Runtime Engine Ergonomics**: Foliage/prop invalidation hooks, async worker-thread chunk meshing queue, and serializable `SculptOp` op-log for multiplayer sync.
+- [ ] **A.3 — First-Class Engine Plugin**: Reference integration plugin (e.g., Godot GDExtension or Bevy plugin) demonstrating live sculpting, Undo/Redo, and persistence end-to-end.
+
+### Track B — Pluggable Real-Earth & Geotechnical Layer
+- [ ] **B.1 — Physical SI Units & Large-World Coordinates**: Optional `f64` georeferenced world origin / CRS support and SI-calibrated material presets (`kPa`, `m/s`, `m²/s`).
+- [ ] **B.2 — Geotechnical & Hydrological Formula Library**: Ready-made pluggable implementations of Mohr–Coulomb shear strength with overburden stress ($\sigma = \rho g h$) and pore-water pressure, Manning's roughness, multi-stratum perched aquitards, and multi-grain sediment sorting (gravel → sand → silt → clay).
+- [ ] **B.3 — Structural Geology & Scientific I/O**: Fault planes, dip/strike folds, karst dissolution models, and standard import/export bridges (GeoTIFF/DEM, LAS/LAZ, VTK, glTF).
+
