@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialRegistry,
     MeshBuffer, MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture,
-    extract_chunk_mesh_buffer_with_config, fbm_2d, presets, step_mechanics_with_moisture,
+    extract_chunk_mesh_buffer_with_config, fair_mesh_buffer, fbm_2d, presets,
+    step_mechanics_with_moisture,
 };
 
 struct MaterialStyle {
@@ -261,6 +262,7 @@ fn extract_all_chunks(world: &TerrainWorld) -> MeshBuffer {
             .indices
             .extend(part.indices.iter().map(|&idx| base + idx));
     }
+    fair_mesh_buffer(&mut combined, ([0.0, 32.0], [0.0, 32.0]), 3);
     combined
 }
 

@@ -48,7 +48,8 @@ typedef struct TsVertex {
 typedef struct TsMeshingConfig {
     uint8_t mode;
     uint8_t lod;
-    uint16_t reserved;
+    uint8_t surface_smoothing;
+    uint8_t reserved;
     float stitch_threshold;
     float border_skirt_depth;
     float wall_smoothing;

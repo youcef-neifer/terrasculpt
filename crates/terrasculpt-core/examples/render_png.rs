@@ -16,7 +16,8 @@ use terrasculpt_core::material::presets;
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialId,
     MaterialRegistry, MeshBuffer, MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3,
-    WaterTableMoisture, extract_chunk_mesh_buffer_with_config, step_mechanics_with_moisture,
+    WaterTableMoisture, extract_chunk_mesh_buffer_with_config, fair_mesh_buffer,
+    step_mechanics_with_moisture,
 };
 
 const WATER_LEVEL: f32 = 10.5;
@@ -433,6 +434,7 @@ fn extract_full_mesh(world: &TerrainWorld) -> MeshBuffer {
             .indices
             .extend(part.indices.iter().map(|&idx| base + idx));
     }
+    fair_mesh_buffer(&mut combined, ([0.0, 32.0], [0.0, 32.0]), 3);
     combined
 }
 
