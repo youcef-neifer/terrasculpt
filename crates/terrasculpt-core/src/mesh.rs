@@ -142,8 +142,21 @@ impl MeshSink for MeshBuffer {
                 blend_weight: w,
             });
         }
-        self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        let d02 = (positions[0][1] - positions[2][1]).abs();
+        let d13 = (positions[1][1] - positions[3][1]).abs();
+        if d02 <= d13 + 1e-5 {
+            self.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        } else {
+            self.indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 3,
+                base + 1,
+                base + 2,
+                base + 3,
+            ]);
+        }
     }
 }
 
@@ -2890,5 +2903,36 @@ mod tests {
             (seam_y - 14.5).abs() < 1e-4,
             "shared clay/topsoil seam corner should average to 14.5, got {seam_y}"
         );
+    }
+
+    #[test]
+    fn push_blended_quad_chooses_shortest_vertical_diagonal() {
+        // Saddle A: diagonal (0, 2) is level (y=1.0), (1, 3) spans 0.0..2.0 -> split on (0, 2).
+        let mut a = MeshBuffer::new();
+        a.push_quad(
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 2.0, 0.0],
+            ],
+            [0.0, 1.0, 0.0],
+            presets::TOPSOIL,
+        );
+        assert_eq!(a.indices, vec![0, 1, 2, 0, 2, 3]);
+
+        // Saddle B (90-deg rotated): diagonal (1, 3) is level (y=1.0), (0, 2) spans 0.0..2.0 -> split on (1, 3).
+        let mut b = MeshBuffer::new();
+        b.push_quad(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 2.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ],
+            [0.0, 1.0, 0.0],
+            presets::TOPSOIL,
+        );
+        assert_eq!(b.indices, vec![0, 1, 3, 1, 2, 3]);
     }
 }
