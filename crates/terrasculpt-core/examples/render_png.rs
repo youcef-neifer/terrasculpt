@@ -23,6 +23,13 @@ const WATER_LEVEL: f32 = 10.5;
 const WATER_MIN: f32 = 0.05;
 const WATER_MAX: f32 = 31.95;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    Shaded,
+    Wireframe,
+    Normals,
+}
+
 #[derive(Clone, Copy)]
 struct CameraPreset {
     name: &'static str,
@@ -45,11 +52,29 @@ const PRESETS: &[CameraPreset] = &[
         clip_z: 33.0,
     },
     CameraPreset {
+        name: "rear_overview",
+        yaw: -2.35,
+        pitch: 0.48,
+        dist: 56.0,
+        target: [16.0, 13.0, 16.0],
+        clip_x: 33.0,
+        clip_z: 33.0,
+    },
+    CameraPreset {
         name: "cave_slice",
         yaw: 0.35,
         pitch: 0.26,
         dist: 38.0,
         target: [14.0, 12.0, 12.0],
+        clip_x: 33.0,
+        clip_z: 12.5,
+    },
+    CameraPreset {
+        name: "cavern_closeup",
+        yaw: 0.28,
+        pitch: 0.16,
+        dist: 17.0,
+        target: [12.5, 9.8, 10.5],
         clip_x: 33.0,
         clip_z: 12.5,
     },
@@ -80,13 +105,43 @@ const PRESETS: &[CameraPreset] = &[
         clip_x: 33.0,
         clip_z: 33.0,
     },
+    CameraPreset {
+        name: "talus_closeup",
+        yaw: 2.55,
+        pitch: 0.72,
+        dist: 13.5,
+        target: [25.5, 13.5, 6.5],
+        clip_x: 33.0,
+        clip_z: 33.0,
+    },
+    CameraPreset {
+        name: "cave_portal",
+        yaw: 0.95,
+        pitch: 0.55,
+        dist: 15.0,
+        target: [17.0, 14.5, 11.5],
+        clip_x: 33.0,
+        clip_z: 33.0,
+    },
 ];
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir = PathBuf::from("target/showcase/screenshots");
     let mut width: usize = 960;
     let mut height: usize = 540;
     let mut preset_filter: Option<String> = None;
+    let mut mode = RenderMode::Shaded;
+    let mut contact_sheet = false;
+    let mut custom = CameraPreset {
+        name: "custom",
+        yaw: 0.78,
+        pitch: 0.50,
+        dist: 40.0,
+        target: [16.0, 13.0, 16.0],
+        clip_x: 33.0,
+        clip_z: 33.0,
+    };
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -111,6 +166,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     preset_filter = Some(val);
                 }
             }
+            "--mode" => {
+                if let Some(val) = args.next() {
+                    mode = match val.as_str() {
+                        "wireframe" => RenderMode::Wireframe,
+                        "normals" => RenderMode::Normals,
+                        _ => RenderMode::Shaded,
+                    };
+                }
+            }
+            "--contact-sheet" => contact_sheet = true,
+            "--yaw" => {
+                if let Some(val) = args.next() {
+                    custom.yaw = val.parse()?;
+                }
+            }
+            "--pitch" => {
+                if let Some(val) = args.next() {
+                    custom.pitch = val.parse()?;
+                }
+            }
+            "--dist" => {
+                if let Some(val) = args.next() {
+                    custom.dist = val.parse()?;
+                }
+            }
+            "--clip-x" => {
+                if let Some(val) = args.next() {
+                    custom.clip_x = val.parse()?;
+                }
+            }
+            "--clip-z" => {
+                if let Some(val) = args.next() {
+                    custom.clip_z = val.parse()?;
+                }
+            }
+            "--target" => {
+                if let Some(val) = args.next() {
+                    let parts: Vec<f32> = val
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<f32>().ok())
+                        .collect();
+                    if parts.len() == 3 {
+                        custom.target = [parts[0], parts[1], parts[2]];
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -119,6 +220,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let world = build_showcase_world();
     let mesh = extract_full_mesh(&world);
 
+    if preset_filter.as_deref() == Some("custom") {
+        let rgb = render_scene(&mesh, width, height, custom, mode);
+        let png = encode_png_rgb(width, height, &rgb);
+        let path = out_dir.join("custom.png");
+        fs::write(&path, &png)?;
+        println!(
+            "Rendered {} ({width}x{height}, {} bytes)",
+            path.display(),
+            png.len()
+        );
+        return Ok(());
+    }
+
+    if contact_sheet {
+        let tile_w = width / 3;
+        let tile_h = height / 3;
+        let tiles: Vec<Vec<u8>> = PRESETS
+            .iter()
+            .map(|&p| render_scene(&mesh, tile_w, tile_h, p, mode))
+            .collect();
+        let (sheet_w, sheet_h, sheet_rgb) = compose_contact_sheet(&tiles, tile_w, tile_h, 3, 3, 3);
+        let png = encode_png_rgb(sheet_w, sheet_h, &sheet_rgb);
+        let suffix = match mode {
+            RenderMode::Shaded => "contact_sheet",
+            RenderMode::Wireframe => "contact_sheet_wireframe",
+            RenderMode::Normals => "contact_sheet_normals",
+        };
+        let path = out_dir.join(format!("{suffix}.png"));
+        fs::write(&path, &png)?;
+        println!(
+            "Rendered {} ({sheet_w}x{sheet_h}, {} bytes)",
+            path.display(),
+            png.len()
+        );
+    }
+
     for preset in PRESETS {
         if let Some(ref filter) = preset_filter
             && filter != "all"
@@ -126,7 +263,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             continue;
         }
-        let rgb = render_scene(&mesh, width, height, *preset);
+        if contact_sheet && preset_filter.is_none() {
+            continue;
+        }
+        let rgb = render_scene(&mesh, width, height, *preset, mode);
         let png = encode_png_rgb(width, height, &rgb);
         let path = out_dir.join(format!("{}.png", preset.name));
         fs::write(&path, &png)?;
@@ -138,6 +278,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn compose_contact_sheet(
+    tiles: &[Vec<u8>],
+    tile_w: usize,
+    tile_h: usize,
+    cols: usize,
+    rows: usize,
+    gap: usize,
+) -> (usize, usize, Vec<u8>) {
+    let sheet_w = cols * tile_w + (cols + 1) * gap;
+    let sheet_h = rows * tile_h + (rows + 1) * gap;
+    let mut out = vec![24_u8; sheet_w * sheet_h * 3];
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
+        if r >= rows {
+            break;
+        }
+        let ox = gap + c * (tile_w + gap);
+        let oy = gap + r * (tile_h + gap);
+        for y in 0..tile_h {
+            let src_start = y * tile_w * 3;
+            let dst_start = ((oy + y) * sheet_w + ox) * 3;
+            out[dst_start..dst_start + tile_w * 3]
+                .copy_from_slice(&tile[src_start..src_start + tile_w * 3]);
+        }
+    }
+
+    (sheet_w, sheet_h, out)
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -286,7 +457,13 @@ struct ShadeVert {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn render_scene(mesh: &MeshBuffer, width: usize, height: usize, preset: CameraPreset) -> Vec<u8> {
+fn render_scene(
+    mesh: &MeshBuffer,
+    width: usize,
+    height: usize,
+    preset: CameraPreset,
+    mode: RenderMode,
+) -> Vec<u8> {
     let mut color_buf = vec![[0.06_f32, 0.075, 0.10]; width * height];
     let mut depth_buf = vec![f32::INFINITY; width * height];
 
@@ -333,36 +510,40 @@ fn render_scene(mesh: &MeshBuffer, width: usize, height: usize, preset: CameraPr
             preset,
             eye,
             false,
+            mode,
             &mut color_buf,
             &mut depth_buf,
         );
     }
 
-    // Composite translucent water-table plane at y = WATER_LEVEL.
-    let water_col = [0.18, 0.62, 0.85];
-    let w_corners = [
-        [WATER_MIN, WATER_LEVEL, WATER_MIN],
-        [WATER_MAX, WATER_LEVEL, WATER_MIN],
-        [WATER_MAX, WATER_LEVEL, WATER_MAX],
-        [WATER_MIN, WATER_LEVEL, WATER_MAX],
-    ];
-    let wv: [ShadeVert; 4] = w_corners.map(|p| ShadeVert {
-        pos: p,
-        norm: [0.0, 1.0, 0.0],
-        col: water_col,
-        clip: transform_point(mvp, p),
-    });
-    for tri in [[0, 1, 2], [0, 2, 3]] {
-        rasterize_triangle(
-            [wv[tri[0]], wv[tri[1]], wv[tri[2]]],
-            width,
-            height,
-            preset,
-            eye,
-            true,
-            &mut color_buf,
-            &mut depth_buf,
-        );
+    // Composite translucent water-table plane at y = WATER_LEVEL (skip in normals mode).
+    if mode != RenderMode::Normals {
+        let water_col = [0.18, 0.62, 0.85];
+        let w_corners = [
+            [WATER_MIN, WATER_LEVEL, WATER_MIN],
+            [WATER_MAX, WATER_LEVEL, WATER_MIN],
+            [WATER_MAX, WATER_LEVEL, WATER_MAX],
+            [WATER_MIN, WATER_LEVEL, WATER_MAX],
+        ];
+        let wv: [ShadeVert; 4] = w_corners.map(|p| ShadeVert {
+            pos: p,
+            norm: [0.0, 1.0, 0.0],
+            col: water_col,
+            clip: transform_point(mvp, p),
+        });
+        for tri in [[0, 1, 2], [0, 2, 3]] {
+            rasterize_triangle(
+                [wv[tri[0]], wv[tri[1]], wv[tri[2]]],
+                width,
+                height,
+                preset,
+                eye,
+                true,
+                mode,
+                &mut color_buf,
+                &mut depth_buf,
+            );
+        }
     }
 
     let mut rgb = Vec::with_capacity(width * height * 3);
@@ -388,6 +569,7 @@ fn rasterize_triangle(
     preset: CameraPreset,
     eye: [f32; 3],
     is_water: bool,
+    mode: RenderMode,
     color_buf: &mut [[f32; 3]],
     depth_buf: &mut [f32],
 ) {
@@ -518,11 +700,23 @@ fn rasterize_triangle(
             let lit = diff * 0.80 + cave_fill;
 
             depth_buf[idx] = z;
-            color_buf[idx] = [
+            if mode == RenderMode::Normals {
+                color_buf[idx] = [n[0] * 0.5 + 0.5, n[1] * 0.5 + 0.5, n[2] * 0.5 + 0.5];
+                continue;
+            }
+            let mut final_col = [
                 albedo[0] * (amb[0] + lit),
                 albedo[1] * (amb[1] + lit),
                 albedo[2] * (amb[2] + lit),
             ];
+            if mode == RenderMode::Wireframe && w0.min(w1).min(w2) < 0.045 {
+                final_col = [
+                    final_col[0] * 0.25,
+                    final_col[1] * 0.25,
+                    final_col[2] * 0.25,
+                ];
+            }
+            color_buf[idx] = final_col;
         }
     }
 }
