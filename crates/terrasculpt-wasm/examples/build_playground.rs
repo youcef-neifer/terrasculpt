@@ -96,6 +96,7 @@ const HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
 <title>TerraSculpt — Live WASM Sculpting Playground</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,3 30,27 2,27' fill='%234ecdc4'/%3E%3C/svg%3E" />
 <style>
   :root {
     --bg: #0e131b;
@@ -208,14 +209,16 @@ const HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
     bottom: max(12px, env(safe-area-inset-bottom));
     left: 50%; transform: translateX(-50%);
     z-index: 30;
-    display: flex; align-items: center; gap: 6px;
+    display: flex; align-items: center; gap: 5px;
     max-width: calc(100vw - 16px);
     overflow-x: auto; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     background: var(--panel); border: 1px solid var(--border);
     border-radius: 14px; padding: 6px 8px;
     backdrop-filter: blur(12px);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
   }
+  .tool-dock::-webkit-scrollbar { display: none; }
   .tool-btn {
     background: rgba(255,255,255,0.06); color: var(--text);
     border: 1px solid transparent; border-radius: 10px;
@@ -237,8 +240,10 @@ const HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
   .loader.hidden { display: none; }
 
   @media (max-width: 600px) {
-    .tool-btn { padding: 7px 10px; font-size: 11px; }
-    .status-pill { font-size: 11px; max-width: 52vw; }
+    .pill { padding: 6px 10px; font-size: 11px; gap: 5px; }
+    .status-pill { max-width: calc(100vw - 122px); }
+    .tool-dock { padding: 5px 6px; gap: 4px; }
+    .tool-btn { padding: 6px 7px; font-size: 11px; }
   }
 </style>
 </head>
@@ -723,7 +728,13 @@ canvas.addEventListener('wheel', e => {
 
 // UI wiring
 const drawer = document.getElementById('drawer');
-if (window.innerWidth < 900 || window.innerHeight < 600) drawer.classList.add('collapsed');
+let wasCompact = window.innerWidth < 900 || window.innerHeight < 600;
+if (wasCompact) drawer.classList.add('collapsed');
+function syncResponsiveDrawer() {
+  const compact = window.innerWidth < 900 || window.innerHeight < 600;
+  if (compact && !wasCompact) drawer.classList.add('collapsed');
+  wasCompact = compact;
+}
 document.getElementById('drawerToggle').addEventListener('click', () => {
   drawer.classList.toggle('collapsed');
 });
@@ -787,9 +798,13 @@ document.getElementById('btnReset').addEventListener('click', () => {
   uploadMeshes(performance.now() - t0);
 });
 
-new ResizeObserver(resize).observe(document.documentElement);
-window.addEventListener('resize', resize);
-window.addEventListener('orientationchange', () => setTimeout(resize, 80));
+function handleViewportChange() {
+  syncResponsiveDrawer();
+  resize();
+}
+new ResizeObserver(handleViewportChange).observe(document.documentElement);
+window.addEventListener('resize', handleViewportChange);
+window.addEventListener('orientationchange', () => setTimeout(handleViewportChange, 80));
 
 // Boot WASM
 (async () => {
