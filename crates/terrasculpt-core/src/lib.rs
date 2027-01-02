@@ -34,8 +34,8 @@ pub use sculpt::{
     SculptResult, SmoothBrush, dig_efficiency,
 };
 pub use sdf::{
-    SdfBoundaryMode, SdfConfig, column_nearest_material, column_signed_distance, sample_sdf,
-    sample_sdf_gradient, sample_sdf_material,
+    ChunkSdfGrid, DEFAULT_SDF_PAD, SdfBoundaryMode, SdfConfig, column_nearest_material,
+    column_signed_distance, sample_sdf, sample_sdf_gradient, sample_sdf_material,
 };
 pub use world::{CHUNK_SIZE, Chunk, ChunkCoord, TerrainWorld};
 
