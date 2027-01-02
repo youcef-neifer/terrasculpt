@@ -163,8 +163,24 @@ impl WaterMeshBuffer {
     }
 }
 
+/// A single underground air-void water span within a column of [`WaterField`].
+///
+/// Columns with multi-story caverns or karst tiers store one [`CaveWaterSpan`]
+/// per underground air void, sorted ascending by `floor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaveWaterSpan {
+    /// Floor elevation of the underground air void in world units.
+    pub floor: f32,
+    /// Ceiling elevation of the underground air void in world units.
+    pub ceiling: f32,
+    /// Water depth pooled on `floor` in world units (`0.0..=(ceiling - floor)`).
+    pub depth: f32,
+    /// Underground 4-way outflow fluxes `[Left(-X), Right(+X), Back(-Z), Front(+Z)]` in m³/s.
+    pub flux: [f32; 4],
+}
+
 /// Bounded 2D shallow-water virtual-pipe grid, coupled dynamic aquifer, and
-/// underground cave-flooding layer synchronized with [`TerrainWorld`].
+/// multi-level underground cave-flooding layer synchronized with [`TerrainWorld`].
 #[derive(Debug, Clone)]
 pub struct WaterField {
     origin_x: i32,
@@ -187,14 +203,8 @@ pub struct WaterField {
     groundwater_scratch: Vec<f32>,
     /// Cached capillary fringe height for [`MoistureField::sample`].
     capillary_height: f32,
-    /// Cached underground cave-void floor elevation (`f32::NAN` if no cave void).
-    cave_floor: Vec<f32>,
-    /// Cached underground cave-void ceiling elevation (`f32::NAN` if no cave void).
-    cave_ceiling: Vec<f32>,
-    /// Underground water depth pooled on `cave_floor` in world units.
-    cave_depth: Vec<f32>,
-    /// Underground 4-way pipe outflow fluxes `[L, R, B, F]` in m³/s.
-    cave_flux: Vec<[f32; 4]>,
+    /// Per-column list of underground cave-void water spans, sorted ascending by floor.
+    cave_spans: Vec<Vec<CaveWaterSpan>>,
 }
 
 impl WaterField {
@@ -222,10 +232,7 @@ impl WaterField {
             groundwater: vec![0.0; count],
             groundwater_scratch: vec![0.0; count],
             capillary_height: 2.5,
-            cave_floor: vec![f32::NAN; count],
-            cave_ceiling: vec![f32::NAN; count],
-            cave_depth: vec![0.0; count],
-            cave_flux: vec![[0.0; 4]; count],
+            cave_spans: vec![Vec::new(); count],
         }
     }
 
@@ -374,49 +381,95 @@ impl WaterField {
         sum * p * area
     }
 
-    /// Returns the underground cave-floor water depth at column `(cx, cz)`, or
-    /// `0.0` if out of bounds or if the column contains no cave void.
+    /// Returns all underground cave-void water spans at column `(cx, cz)`,
+    /// sorted ascending by floor elevation.
     #[must_use]
-    pub fn cave_depth_at(&self, cx: i32, cz: i32) -> f32 {
+    pub fn cave_layers_at(&self, cx: i32, cz: i32) -> &[CaveWaterSpan] {
         self.index_of(cx, cz)
-            .map_or(0.0, |idx| self.cave_depth[idx])
+            .map_or(&[], |idx| self.cave_spans[idx].as_slice())
     }
 
-    /// Returns the underground cave water surface elevation `cave_floor + cave_depth`
-    /// at `(cx, cz)` if the column has a flooded cave void.
+    /// Returns the total underground cave-floor water depth across all cave
+    /// tiers at column `(cx, cz)`, or `0.0` if out of bounds or no cave void exists.
+    #[must_use]
+    pub fn cave_depth_at(&self, cx: i32, cz: i32) -> f32 {
+        self.index_of(cx, cz).map_or(0.0, |idx| {
+            self.cave_spans[idx].iter().map(|s| s.depth).sum()
+        })
+    }
+
+    /// Returns the underground cave water surface elevation `floor + depth`
+    /// for the lowest flooded cave void at `(cx, cz)`.
     #[must_use]
     pub fn cave_water_surface_y(&self, cx: i32, cz: i32) -> Option<f32> {
         let idx = self.index_of(cx, cz)?;
-        let floor = self.cave_floor[idx];
-        let d = self.cave_depth[idx];
-        if floor.is_finite() && d > 1e-6 {
-            Some(floor + d)
-        } else {
-            None
-        }
+        self.cave_spans[idx]
+            .iter()
+            .find(|s| s.depth > 1e-6)
+            .map(|s| s.floor + s.depth)
     }
 
-    /// Returns total water volume currently pooled inside underground cave voids.
+    /// Returns total water volume currently pooled inside all underground cave voids.
     #[must_use]
     pub fn cave_volume(&self) -> f32 {
         let area = self.cell_size * self.cell_size;
-        let sum: f32 = self.cave_depth.iter().copied().sum();
+        let sum: f32 = self
+            .cave_spans
+            .iter()
+            .flat_map(|spans| spans.iter())
+            .map(|s| s.depth)
+            .sum();
         sum * area
     }
 
-    /// Adds `depth_m` of water directly onto the underground cave floor at `(cx, cz)`
-    /// (clamped to the void's ceiling headroom if a cave void exists).
+    /// Adds `depth_m` of water directly onto the lowest underground cave floor
+    /// at `(cx, cz)` (clamped to that void's ceiling headroom).
     pub fn add_cave_water(&mut self, cx: i32, cz: i32, depth_m: f32) {
         if !depth_m.is_finite() || depth_m <= 0.0 {
             return;
         }
-        if let Some(idx) = self.index_of(cx, cz) {
-            let floor = self.cave_floor[idx];
-            let ceil = self.cave_ceiling[idx];
-            if floor.is_finite() && ceil.is_finite() && ceil > floor {
-                self.cave_depth[idx] = (self.cave_depth[idx] + depth_m).min(ceil - floor);
+        if let Some(idx) = self.index_of(cx, cz)
+            && let Some(span) = self.cave_spans[idx].first_mut()
+            && span.ceiling > span.floor
+        {
+            span.depth = (span.depth + depth_m).min(span.ceiling - span.floor);
+        }
+    }
+
+    /// Adds `depth_m` of water into the underground cave void containing (or
+    /// vertically nearest to) elevation `y` at column `(cx, cz)`.
+    ///
+    /// Returns `true` if a cave void was found and updated.
+    pub fn add_cave_water_at_elevation(&mut self, cx: i32, cz: i32, y: f32, depth_m: f32) -> bool {
+        if !depth_m.is_finite() || depth_m <= 0.0 || !y.is_finite() {
+            return false;
+        }
+        let Some(idx) = self.index_of(cx, cz) else {
+            return false;
+        };
+        let spans = &mut self.cave_spans[idx];
+        if spans.is_empty() {
+            return false;
+        }
+        let mut best_i = 0usize;
+        let mut best_dist = f32::INFINITY;
+        for (i, s) in spans.iter().enumerate() {
+            let d = if y >= s.floor && y <= s.ceiling {
+                0.0
+            } else {
+                (s.floor - y).max(y - s.ceiling)
+            };
+            if d < best_dist {
+                best_dist = d;
+                best_i = i;
             }
         }
+        let span = &mut spans[best_i];
+        if span.ceiling > span.floor {
+            span.depth = (span.depth + depth_m).min(span.ceiling - span.floor);
+            return true;
+        }
+        false
     }
 
     /// Adds `depth_m` of water to column `(cx, cz)` if in bounds and finite.
@@ -724,7 +777,7 @@ impl WaterField {
                 max_depth = d;
             }
             gw_sum += self.groundwater[idx];
-            cave_sum += self.cave_depth[idx];
+            cave_sum += self.cave_spans[idx].iter().map(|s| s.depth).sum::<f32>();
         }
 
         WaterStepReport {
@@ -865,7 +918,7 @@ impl WaterField {
         let mut cave_inflow_vol = 0.0_f32;
 
         // 4a. Bidirectional sinkhole / cave-portal exchange between open surface
-        //     columns and adjacent underground cave voids.
+        //     columns and adjacent underground cave voids (matching vertically).
         let portal_alpha = (dt * 4.0).clamp(0.0, 0.25);
         for lz in 0..length {
             for lx in 0..width {
@@ -881,123 +934,113 @@ impl WaterField {
             }
         }
 
-        // 4b. Underground cave-to-cave virtual-pipe shallow-water flow.
+        // 4b. Multi-level underground cave-to-cave flow across vertically overlapping spans.
+        // Record exact (dst_col, dst_span_idx, inflow_flux) transfers so upper and lower
+        // tiers never bleed across solid rock ceilings and mass is conserved strictly.
+        let mut inflows: Vec<Vec<f32>> = self
+            .cave_spans
+            .iter()
+            .map(|spans| vec![0.0_f32; spans.len()])
+            .collect();
+
         for lz in 0..length {
             for lx in 0..width {
                 let idx = lz * width + lx;
-                let floor = self.cave_floor[idx];
-                let d_cur = self.cave_depth[idx];
-                if !floor.is_finite() || d_cur <= 1e-7 {
-                    self.cave_flux[idx] = [0.0; 4];
+                let span_count = self.cave_spans[idx].len();
+                if span_count == 0 {
                     continue;
                 }
-                let ceil = self.cave_ceiling[idx];
-                let h_cur = floor + d_cur;
-                let mut flux = self.cave_flux[idx];
-
                 let neighbors = [
-                    (DIR_LEFT, if lx > 0 { Some(idx - 1) } else { None }),
-                    (DIR_RIGHT, if lx + 1 < width { Some(idx + 1) } else { None }),
-                    (DIR_BACK, if lz > 0 { Some(idx - width) } else { None }),
-                    (
-                        DIR_FRONT,
-                        if lz + 1 < length {
-                            Some(idx + width)
-                        } else {
-                            None
-                        },
-                    ),
+                    (DIR_LEFT, (lx > 0).then(|| idx - 1)),
+                    (DIR_RIGHT, (lx + 1 < width).then(|| idx + 1)),
+                    (DIR_BACK, (lz > 0).then(|| idx - width)),
+                    (DIR_FRONT, (lz + 1 < length).then(|| idx + width)),
                 ];
 
-                for (dir, nb_opt) in neighbors {
-                    flux[dir] = if let Some(nb) = nb_opt {
-                        let nb_floor = self.cave_floor[nb];
-                        let nb_ceil = self.cave_ceiling[nb];
-                        if nb_floor.is_finite() && floor < nb_ceil && nb_floor < ceil {
-                            let nb_headroom = (nb_ceil - nb_floor - self.cave_depth[nb]).max(0.0);
-                            if nb_headroom > 1e-6 {
-                                let dh = h_cur - (nb_floor + self.cave_depth[nb]);
-                                let raw = (damping * flux[dir] + flux_factor * dh).max(0.0);
-                                // Cap pipe outflow to destination ceiling headroom for strict mass conservation.
-                                raw.min((nb_headroom * cell_area) / (4.0 * dt))
-                            } else {
-                                0.0
+                for si in 0..span_count {
+                    let span = self.cave_spans[idx][si];
+                    if span.depth <= 1e-7 {
+                        self.cave_spans[idx][si].flux = [0.0; 4];
+                        continue;
+                    }
+                    let h_cur = span.floor + span.depth;
+                    let mut flux = span.flux;
+                    let mut targets: [Option<(usize, usize)>; 4] = [None; 4];
+
+                    for (dir, nb_opt) in neighbors {
+                        flux[dir] = 0.0;
+                        let Some(nb) = nb_opt else {
+                            continue;
+                        };
+                        // Find the neighbor span with the largest vertical overlap with `span`.
+                        let mut best_nb: Option<(usize, f32)> = None;
+                        for (nsi, nspan) in self.cave_spans[nb].iter().enumerate() {
+                            let overlap =
+                                span.ceiling.min(nspan.ceiling) - span.floor.max(nspan.floor);
+                            if overlap > 1e-3
+                                && best_nb.is_none_or(|(_, best_ov)| overlap > best_ov)
+                            {
+                                best_nb = Some((nsi, overlap));
                             }
-                        } else {
-                            0.0
                         }
-                    } else {
-                        0.0
-                    };
-                }
+                        if let Some((nsi, _)) = best_nb {
+                            let nspan = self.cave_spans[nb][nsi];
+                            let nb_headroom = (nspan.ceiling - nspan.floor - nspan.depth).max(0.0);
+                            if nb_headroom > 1e-6 {
+                                let dh = h_cur - (nspan.floor + nspan.depth);
+                                let raw = (damping * span.flux[dir] + flux_factor * dh).max(0.0);
+                                flux[dir] = raw.min((nb_headroom * cell_area) / (4.0 * dt));
+                                if flux[dir] > 0.0 {
+                                    targets[dir] = Some((nb, nsi));
+                                }
+                            }
+                        }
+                    }
 
-                let out_vol = (flux[0] + flux[1] + flux[2] + flux[3]) * dt;
-                let max_vol = d_cur * cell_area;
-                if out_vol > max_vol && out_vol > 1e-12 {
-                    let scale = (max_vol / out_vol).min(1.0);
-                    flux[0] *= scale;
-                    flux[1] *= scale;
-                    flux[2] *= scale;
-                    flux[3] *= scale;
+                    let out_vol = (flux[0] + flux[1] + flux[2] + flux[3]) * dt;
+                    let max_vol = span.depth * cell_area;
+                    if out_vol > max_vol && out_vol > 1e-12 {
+                        let scale = (max_vol / out_vol).min(1.0);
+                        for f in &mut flux {
+                            *f *= scale;
+                        }
+                    }
+                    self.cave_spans[idx][si].flux = flux;
+                    for dir in 0..4 {
+                        if let Some((nb, nsi)) = targets[dir] {
+                            inflows[nb][nsi] += flux[dir];
+                        }
+                    }
                 }
-                self.cave_flux[idx] = flux;
             }
         }
 
-        for lz in 0..length {
-            for lx in 0..width {
-                let idx = lz * width + lx;
-                let floor = self.cave_floor[idx];
-                if !floor.is_finite() {
-                    continue;
-                }
-                let max_h = (self.cave_ceiling[idx] - floor).max(0.0);
-                let flux = self.cave_flux[idx];
-                let in_l = if lx > 0 {
-                    self.cave_flux[idx - 1][DIR_RIGHT]
-                } else {
-                    0.0
-                };
-                let in_r = if lx + 1 < width {
-                    self.cave_flux[idx + 1][DIR_LEFT]
-                } else {
-                    0.0
-                };
-                let in_b = if lz > 0 {
-                    self.cave_flux[idx - width][DIR_FRONT]
-                } else {
-                    0.0
-                };
-                let in_f = if lz + 1 < length {
-                    self.cave_flux[idx + width][DIR_BACK]
-                } else {
-                    0.0
-                };
-                let inflow = in_l + in_r + in_b + in_f;
-                let outflow = flux[0] + flux[1] + flux[2] + flux[3];
-                self.cave_depth[idx] =
-                    (self.cave_depth[idx] + dt * (inflow - outflow) / cell_area).clamp(0.0, max_h);
+        for idx in 0..self.cave_spans.len() {
+            for si in 0..self.cave_spans[idx].len() {
+                let span = &mut self.cave_spans[idx][si];
+                let max_h = (span.ceiling - span.floor).max(0.0);
+                let outflow = span.flux[0] + span.flux[1] + span.flux[2] + span.flux[3];
+                let inflow = inflows[idx][si];
+                span.depth = (span.depth + dt * (inflow - outflow) / cell_area).clamp(0.0, max_h);
             }
         }
 
-        // 4c. Subsurface aquifer seepage into deep underground caverns.
+        // 4c. Subsurface aquifer seepage into all underground caverns intersecting the water table.
         if config.spring_emergence_rate.is_finite() && config.spring_emergence_rate > 0.0 {
             let seep_frac = (1.0 - (-config.spring_emergence_rate * dt).exp()).clamp(0.0, 1.0);
-            for idx in 0..self.cave_depth.len() {
-                let floor = self.cave_floor[idx];
-                if !floor.is_finite() {
-                    continue;
-                }
-                let ceil = self.cave_ceiling[idx];
-                let target = self.groundwater[idx].min(ceil);
-                let water_y = floor + self.cave_depth[idx];
-                let excess = target - water_y;
-                if excess > 1e-5 {
-                    let headroom = (ceil - water_y).max(0.0);
-                    let add_d = (excess * seep_frac * porosity).min(headroom);
-                    if add_d > 0.0 {
-                        self.cave_depth[idx] += add_d;
-                        self.groundwater[idx] = (self.groundwater[idx] - add_d / porosity).max(0.0);
+            for idx in 0..self.cave_spans.len() {
+                for span in &mut self.cave_spans[idx] {
+                    let target = self.groundwater[idx].min(span.ceiling);
+                    let water_y = span.floor + span.depth;
+                    let excess = target - water_y;
+                    if excess > 1e-5 {
+                        let headroom = (span.ceiling - water_y).max(0.0);
+                        let add_d = (excess * seep_frac * porosity).min(headroom);
+                        if add_d > 0.0 {
+                            span.depth += add_d;
+                            self.groundwater[idx] =
+                                (self.groundwater[idx] - add_d / porosity).max(0.0);
+                        }
                     }
                 }
             }
@@ -1008,36 +1051,41 @@ impl WaterField {
 
     #[inline]
     fn exchange_portal_pair(&mut self, a: usize, b: usize, alpha: f32, cell_area: f32) -> f32 {
-        let a_has_cave = self.cave_floor[a].is_finite();
-        let b_has_cave = self.cave_floor[b].is_finite();
+        let a_has_cave = !self.cave_spans[a].is_empty();
+        let b_has_cave = !self.cave_spans[b].is_empty();
         if a_has_cave == b_has_cave {
             return 0.0;
         }
         let (open_idx, cave_idx) = if a_has_cave { (b, a) } else { (a, b) };
         let open_h = self.terrain_height[open_idx];
-        let cave_floor = self.cave_floor[cave_idx];
-        let cave_ceil = self.cave_ceiling[cave_idx];
 
-        // Open surface must drop below the cave overhang ceiling to connect to the portal.
-        if open_h >= cave_ceil {
+        // Pick the highest cave tier whose ceiling sits above the open surface portal.
+        let Some(si) = self.cave_spans[cave_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, s)| open_h < s.ceiling)
+            .map(|(i, _)| i)
+        else {
             return 0.0;
-        }
+        };
 
+        let span = self.cave_spans[cave_idx][si];
         let w_open = open_h + self.depth[open_idx];
-        let w_cave = cave_floor + self.cave_depth[cave_idx];
+        let w_cave = span.floor + span.depth;
         let dh = w_open - w_cave;
         if dh > 1e-6 && self.depth[open_idx] > 1e-7 {
-            let headroom = (cave_ceil - w_cave).max(0.0);
+            let headroom = (span.ceiling - w_cave).max(0.0);
             let move_d = (alpha * dh).min(self.depth[open_idx]).min(headroom);
             if move_d > 0.0 {
                 self.depth[open_idx] -= move_d;
-                self.cave_depth[cave_idx] += move_d;
+                self.cave_spans[cave_idx][si].depth += move_d;
                 return move_d * cell_area;
             }
-        } else if dh < -1e-6 && self.cave_depth[cave_idx] > 1e-7 {
-            let move_d = (alpha * (-dh)).min(self.cave_depth[cave_idx]);
+        } else if dh < -1e-6 && span.depth > 1e-7 {
+            let move_d = (alpha * (-dh)).min(span.depth);
             if move_d > 0.0 {
-                self.cave_depth[cave_idx] -= move_d;
+                self.cave_spans[cave_idx][si].depth -= move_d;
                 self.depth[open_idx] += move_d;
             }
         }
@@ -1060,31 +1108,38 @@ impl WaterField {
                         .get(top_iv.material)
                         .map_or(0.2, |props| props.permeability);
 
-                    // Locate the lowest underground air void between consecutive solid intervals.
-                    let mut found_void = None;
+                    // Synchronize all underground air voids in this column, preserving
+                    // existing water depth/flux by vertical overlap matching.
+                    let prev_spans = &self.cave_spans[idx];
+                    let mut next_spans: Vec<CaveWaterSpan> = Vec::new();
                     for pair in col.intervals().windows(2) {
-                        if pair[1].y_min - pair[0].y_max > 1e-3 {
-                            found_void = Some((pair[0].y_max, pair[1].y_min));
-                            break;
+                        let floor = pair[0].y_max;
+                        let ceil = pair[1].y_min;
+                        if ceil - floor > 1e-3 {
+                            let mut depth = 0.0_f32;
+                            let mut flux = [0.0_f32; 4];
+                            let mut best_ov = 0.0_f32;
+                            for old in prev_spans {
+                                let ov = ceil.min(old.ceiling) - floor.max(old.floor);
+                                if ov > best_ov {
+                                    best_ov = ov;
+                                    depth = old.depth.clamp(0.0, ceil - floor);
+                                    flux = old.flux;
+                                }
+                            }
+                            next_spans.push(CaveWaterSpan {
+                                floor,
+                                ceiling: ceil,
+                                depth,
+                                flux,
+                            });
                         }
                     }
-                    if let Some((floor, ceil)) = found_void {
-                        self.cave_floor[idx] = floor;
-                        self.cave_ceiling[idx] = ceil;
-                        self.cave_depth[idx] = self.cave_depth[idx].clamp(0.0, ceil - floor);
-                    } else {
-                        self.cave_floor[idx] = f32::NAN;
-                        self.cave_ceiling[idx] = f32::NAN;
-                        self.cave_depth[idx] = 0.0;
-                        self.cave_flux[idx] = [0.0; 4];
-                    }
+                    self.cave_spans[idx] = next_spans;
                 } else {
                     self.terrain_height[idx] = 0.0;
                     self.permeability[idx] = 0.0;
-                    self.cave_floor[idx] = f32::NAN;
-                    self.cave_ceiling[idx] = f32::NAN;
-                    self.cave_depth[idx] = 0.0;
-                    self.cave_flux[idx] = [0.0; 4];
+                    self.cave_spans[idx].clear();
                 }
             }
         }
@@ -1177,12 +1232,14 @@ impl WaterField {
                     max_y = max_y.max(top);
                     col_wet = true;
                 }
-                if self.cave_floor[idx].is_finite() && self.cave_depth[idx] >= thresh {
-                    let top = self.cave_floor[idx] + self.cave_depth[idx];
-                    let bot = self.cave_floor[idx].min(top - min_slab);
-                    min_y = min_y.min(bot);
-                    max_y = max_y.max(top);
-                    col_wet = true;
+                for span in &self.cave_spans[idx] {
+                    if span.depth >= thresh {
+                        let top = span.floor + span.depth;
+                        let bot = span.floor.min(top - min_slab);
+                        min_y = min_y.min(bot);
+                        max_y = max_y.max(top);
+                        col_wet = true;
+                    }
                 }
                 if col_wet {
                     any_wet = true;
@@ -1460,11 +1517,13 @@ impl WaterField {
             let d = (bot - wy).max(wy - top);
             best = best.min(d);
         }
-        if self.cave_floor[idx].is_finite() && self.cave_depth[idx] >= thresh {
-            let top = self.cave_floor[idx] + self.cave_depth[idx];
-            let bot = self.cave_floor[idx].min(top - min_slab);
-            let d = (bot - wy).max(wy - top);
-            best = best.min(d);
+        for span in &self.cave_spans[idx] {
+            if span.depth >= thresh {
+                let top = span.floor + span.depth;
+                let bot = span.floor.min(top - min_slab);
+                let d = (bot - wy).max(wy - top);
+                best = best.min(d);
+            }
         }
         best.clamp(-band, band)
     }
@@ -1474,21 +1533,23 @@ impl WaterField {
         let cx = (wx / self.cell_size).floor() as i32;
         let cz = (wz / self.cell_size).floor() as i32;
         if let Some(idx) = self.index_of(cx, cz) {
-            let has_surf = self.depth[idx] >= thresh;
-            let has_cave = self.cave_floor[idx].is_finite() && self.cave_depth[idx] >= thresh;
-            if has_surf && has_cave {
-                let surf_dist = (self.terrain_height[idx] + self.depth[idx] - wy).abs();
-                let cave_dist = (self.cave_floor[idx] + self.cave_depth[idx] - wy).abs();
-                if cave_dist < surf_dist {
-                    return (self.cave_depth[idx], [0.0, 0.0]);
+            let mut best_dist = f32::INFINITY;
+            let mut best_attr = (thresh, [0.0, 0.0]);
+            if self.depth[idx] >= thresh {
+                best_dist = (self.terrain_height[idx] + self.depth[idx] - wy).abs();
+                best_attr = (self.depth[idx], self.velocity[idx]);
+            }
+            for span in &self.cave_spans[idx] {
+                if span.depth >= thresh {
+                    let cave_dist = (span.floor + span.depth - wy).abs();
+                    if cave_dist < best_dist {
+                        best_dist = cave_dist;
+                        best_attr = (span.depth, [0.0, 0.0]);
+                    }
                 }
-                return (self.depth[idx], self.velocity[idx]);
             }
-            if has_surf {
-                return (self.depth[idx], self.velocity[idx]);
-            }
-            if has_cave {
-                return (self.cave_depth[idx], [0.0, 0.0]);
+            if best_dist.is_finite() {
+                return best_attr;
             }
         }
         (thresh, [0.0, 0.0])
@@ -1553,24 +1614,24 @@ impl MoistureField for WaterField {
             0.0
         };
 
-        // 3. Flooded underground cave-floor wetness.
-        let cave_d = self.cave_depth[idx];
-        let cave_floor = self.cave_floor[idx];
-        let cave_m = if cave_floor.is_finite() && cave_d > 1e-4 {
-            let cave_water_y = cave_floor + cave_d;
-            let depth_factor = (cave_d / 0.15).clamp(0.0, 1.0);
-            let dist = if y >= cave_floor && y <= cave_water_y {
-                0.0
-            } else if y < cave_floor {
-                cave_floor - y
-            } else {
-                y - cave_water_y
-            };
-            let reach = (2.0 * self.cell_size).max(1.0);
-            depth_factor * (1.0 - dist / reach).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        // 3. Flooded underground cave-floor wetness across all cave tiers.
+        let reach = (2.0 * self.cell_size).max(1.0);
+        let mut cave_m = 0.0_f32;
+        for span in &self.cave_spans[idx] {
+            if span.depth > 1e-4 {
+                let cave_water_y = span.floor + span.depth;
+                let depth_factor = (span.depth / 0.15).clamp(0.0, 1.0);
+                let dist = if y >= span.floor && y <= cave_water_y {
+                    0.0
+                } else if y < span.floor {
+                    span.floor - y
+                } else {
+                    y - cave_water_y
+                };
+                let tier_m = depth_factor * (1.0 - dist / reach).clamp(0.0, 1.0);
+                cave_m = cave_m.max(tier_m);
+            }
+        }
 
         surface_m.max(aquifer_m).max(cave_m)
     }
@@ -1972,5 +2033,90 @@ mod tests {
         );
         assert!(has_bottom, "expected 3D water volume bottom faces");
         assert!(has_sides, "expected 3D water volume side walls");
+    }
+
+    #[test]
+    fn multi_level_stacked_caverns_flood_flow_and_mesh_independently() {
+        // Build a 16x16 rock block with TWO vertically stacked cave galleries:
+        // - Lower cavern: y in [3.0, 6.0], sloped gently toward +X
+        // - Solid granite separator: y in [6.0, 10.0]
+        // - Upper gallery: y in [10.0, 13.0], sloped gently toward -X
+        let mut world = make_flat_world(16, 1.0, 18.0);
+        for z in 5..11 {
+            for x in 3..13 {
+                #[allow(clippy::cast_precision_loss)]
+                let lower_floor = 3.5 - (x as f32 - 3.0) * 0.08;
+                #[allow(clippy::cast_precision_loss)]
+                let upper_floor = 10.0 + (x as f32 - 3.0) * 0.08;
+                let col = world.column_mut(x, z);
+                let _ = col.carve_range(lower_floor, 6.0);
+                let _ = col.carve_range(upper_floor, 13.0);
+            }
+        }
+
+        let mut water = WaterField::from_world_chunks(&world);
+        // Sync initial cave topology.
+        let _ = water.step(&world, 0.01, WaterSimConfig::default());
+
+        let layers = water.cave_layers_at(8, 8);
+        assert_eq!(
+            layers.len(),
+            2,
+            "expected 2 stacked cave voids at (8, 8), got {}",
+            layers.len()
+        );
+
+        // Pour water into the lower cavern on the west side (x=4) and into the upper
+        // gallery on the east side (x=11) so they flow in opposite directions!
+        for z in 6..10 {
+            assert!(water.add_cave_water_at_elevation(4, z, 4.0, 1.8));
+            assert!(water.add_cave_water_at_elevation(11, z, 11.5, 1.6));
+        }
+        let initial_vol = water.cave_volume();
+        assert!(initial_vol > 10.0);
+
+        for _ in 0..35 {
+            let _ = water.step(&world, 0.06, WaterSimConfig::default());
+        }
+
+        // Strict mass conservation across both stacked tiers.
+        assert!(
+            (water.cave_volume() - initial_vol).abs() < 1e-3,
+            "expected exact mass conservation across 2 cave tiers: before={initial_vol}, after={}",
+            water.cave_volume()
+        );
+
+        // Lower tier should have flowed east (+X); upper tier should have flowed west (-X).
+        let east_layers = water.cave_layers_at(10, 8);
+        let west_layers = water.cave_layers_at(5, 8);
+        assert!(
+            east_layers[0].depth > 0.05,
+            "expected lower tier water to flow east to x=10, got {}",
+            east_layers[0].depth
+        );
+        assert!(
+            west_layers[1].depth > 0.05,
+            "expected upper tier water to flow west to x=5, got {}",
+            west_layers[1].depth
+        );
+
+        // Extracted 3D water mesh must contain distinct vertices in BOTH tiers.
+        let mesh = water.extract_mesh(0.04);
+        let has_lower_mesh = mesh
+            .vertices
+            .iter()
+            .any(|v| v.position[1] > 2.5 && v.position[1] < 6.0);
+        let has_upper_mesh = mesh
+            .vertices
+            .iter()
+            .any(|v| v.position[1] > 10.0 && v.position[1] < 13.0);
+        assert!(
+            has_lower_mesh,
+            "expected 3D water mesh in lower cavern tier"
+        );
+        assert!(
+            has_upper_mesh,
+            "expected 3D water mesh in upper gallery tier"
+        );
     }
 }
