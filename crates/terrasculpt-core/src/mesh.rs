@@ -864,6 +864,7 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         [y0_a, y0_b, y1_b, y1_a],
         material,
         pinch_below,
+        neighbor.is_some_and(|n| !n.is_empty()),
         config,
     );
 }
@@ -1061,7 +1062,15 @@ fn sample_smooth_seam_height(
 }
 
 /// Emits a vertical side quad with grid-aligned watertight XZ corners and
-/// smooth per-vertex horizontal normals.
+/// smooth per-vertex horizontal normals, subdividing tall walls along global
+/// horizontal ring planes (`1.5 * cell_size * lod_step`) so adjacent walls
+/// share identical intermediate vertex heights with zero T-junctions.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
     world: &TerrainWorld,
     sink: &mut S,
@@ -1069,6 +1078,7 @@ fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
     ys: [f32; 4],
     material: MaterialId,
     pinch_below: Option<(f32, MaterialId)>,
+    subdivide_rings: bool,
     config: MeshingConfig,
 ) {
     let [xa, za] = edge.p_a;
@@ -1113,18 +1123,97 @@ fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
         }
     }
 
-    sink.push_blended_quad(
-        [
-            [xa, y0_a, za],
-            [xb, y0_b, zb],
-            [xb, y1_b, zb],
-            [xa, y1_a, za],
-        ],
-        normals,
-        material,
-        bm,
-        bw,
-    );
+    let ring_step = (world.cell_size() * config.lod_step() as f32 * 1.5).max(0.25);
+    let min_y = y0_a.min(y0_b);
+    let max_y = y1_a.max(y1_b);
+    let first_k = ((min_y + INTERVAL_EPSILON) / ring_step).floor() as i32 + 1;
+    let last_k = ((max_y - INTERVAL_EPSILON) / ring_step).ceil() as i32 - 1;
+
+    if !subdivide_rings || first_k > last_k {
+        sink.push_blended_quad(
+            [
+                [xa, y0_a, za],
+                [xb, y0_b, zb],
+                [xb, y1_b, zb],
+                [xa, y1_a, za],
+            ],
+            normals,
+            material,
+            bm,
+            bw,
+        );
+        return;
+    }
+
+    let interp_n = |n0: [f32; 3], n1: [f32; 3], t: f32| {
+        let nx = n0[0] + (n1[0] - n0[0]) * t;
+        let ny = n0[1] + (n1[1] - n0[1]) * t;
+        let nz = n0[2] + (n1[2] - n0[2]) * t;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if len > 1e-6 {
+            [nx / len, ny / len, nz / len]
+        } else {
+            n0
+        }
+    };
+    let frac = |y: f32, y0: f32, y1: f32| {
+        let d = y1 - y0;
+        if d > INTERVAL_EPSILON {
+            ((y - y0) / d).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+
+    let mut cur_a = y0_a;
+    let mut cur_b = y0_b;
+    for k in first_k..=last_k + 1 {
+        let (next_a, next_b) = if k <= last_k {
+            let y_ring = k as f32 * ring_step;
+            (y_ring.clamp(y0_a, y1_a), y_ring.clamp(y0_b, y1_b))
+        } else {
+            (y1_a, y1_b)
+        };
+        if (next_a - cur_a).max(next_b - cur_b) <= INTERVAL_EPSILON {
+            continue;
+        }
+        let ta0 = frac(cur_a, y0_a, y1_a);
+        let ta1 = frac(next_a, y0_a, y1_a);
+        let tb0 = frac(cur_b, y0_b, y1_b);
+        let tb1 = frac(next_b, y0_b, y1_b);
+        let ring_normals = [
+            interp_n(normals[0], normals[3], ta0),
+            interp_n(normals[1], normals[2], tb0),
+            interp_n(normals[1], normals[2], tb1),
+            interp_n(normals[0], normals[3], ta1),
+        ];
+        let ring_bw = [
+            bw[0] + (bw[3] - bw[0]) * ta0,
+            bw[1] + (bw[2] - bw[1]) * tb0,
+            bw[1] + (bw[2] - bw[1]) * tb1,
+            bw[0] + (bw[3] - bw[0]) * ta1,
+        ];
+        let ring_bm = [
+            if ring_bw[0] > 0.0 { bm[0] } else { material },
+            if ring_bw[1] > 0.0 { bm[1] } else { material },
+            if ring_bw[2] > 0.0 { bm[2] } else { material },
+            if ring_bw[3] > 0.0 { bm[3] } else { material },
+        ];
+        sink.push_blended_quad(
+            [
+                [xa, cur_a, za],
+                [xb, cur_b, zb],
+                [xb, next_b, zb],
+                [xa, next_a, za],
+            ],
+            ring_normals,
+            material,
+            ring_bm,
+            ring_bw,
+        );
+        cur_a = next_a;
+        cur_b = next_b;
+    }
 }
 
 /// Vertical probe offset (in world units) used to sample solid occupancy just
@@ -2934,5 +3023,51 @@ mod tests {
             presets::TOPSOIL,
         );
         assert_eq!(b.indices, vec![0, 1, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn tall_cave_walls_subdivide_at_matching_global_ring_elevations() {
+        let mut world = TerrainWorld::default();
+        // Tall 6m interior cliff at x=4..5 facing an allocated pit floor at x=5..6
+        // (cell_size = 1.0 -> ring_step = 1.5).
+        world
+            .column_mut(4, 4)
+            .insert_material(0.0, 6.0, presets::GRANITE);
+        world
+            .column_mut(4, 5)
+            .insert_material(0.0, 6.0, presets::GRANITE);
+        world
+            .column_mut(5, 4)
+            .insert_material(0.0, 0.5, presets::BEDROCK);
+        world
+            .column_mut(5, 5)
+            .insert_material(0.0, 0.5, presets::BEDROCK);
+
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+
+        let mut shared_edge_ys: Vec<f32> = mesh
+            .vertices
+            .iter()
+            .filter(|v| {
+                v.normal[1].abs() < 0.1
+                    && (v.position[0] - 5.0).abs() < 1e-4
+                    && (v.position[2] - 5.0).abs() < 1e-4
+            })
+            .map(|v| v.position[1])
+            .collect();
+        shared_edge_ys.sort_by(f32::total_cmp);
+        shared_edge_ys.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+
+        // Expect intermediate global ring elevations at 1.5, 3.0, and 4.5 between 0.5 and 6.0.
+        for expected in [0.5_f32, 1.5, 3.0, 4.5, 6.0] {
+            assert!(
+                shared_edge_ys.iter().any(|&y| (y - expected).abs() < 1e-3),
+                "expected subdivided ring elevation {expected}, got {shared_edge_ys:?}"
+            );
+        }
     }
 }
