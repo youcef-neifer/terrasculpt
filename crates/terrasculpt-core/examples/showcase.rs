@@ -67,7 +67,7 @@ fn main() {
 
     let (world, stats) = build_showcase_world();
     let mesh = extract_all_chunks(&world);
-    let water_mesh = simulate_showcase_water(&world, stats.water_level);
+    let (water_field, water_mesh) = simulate_showcase_water(&world, stats.water_level);
 
     let obj_path = out_dir.join("terrasculpt_showcase.obj");
     let mtl_path = out_dir.join("terrasculpt_showcase.mtl");
@@ -75,7 +75,7 @@ fn main() {
 
     write_mtl(&mtl_path);
     write_obj(&obj_path, "terrasculpt_showcase.mtl", &mesh);
-    write_html_viewer(&html_path, &mesh, &water_mesh, &stats);
+    write_html_viewer(&html_path, &mesh, &water_field, &water_mesh, &stats);
 
     println!("TerraSculpt showcase exported to {}:", out_dir.display());
     println!(
@@ -319,42 +319,53 @@ fn write_obj(path: &Path, mtl_filename: &str, mesh: &MeshBuffer) {
     fs::write(path, out).expect("failed to write OBJ file");
 }
 
-fn simulate_showcase_water(world: &TerrainWorld, water_level: f32) -> WaterMeshBuffer {
+fn simulate_showcase_water(
+    world: &TerrainWorld,
+    water_level: f32,
+) -> (WaterField, WaterMeshBuffer) {
     let mut water = WaterField::from_world_chunks(world);
     water.set_aquifer_level(water_level);
     let cfg = WaterSimConfig {
-        infiltration_rate: 0.06,
+        infiltration_rate: 0.03,
+        spring_emergence_rate: 4.5,
+        aquifer_porosity: 0.65,
         ..WaterSimConfig::hydrological()
     };
-    for step in 0..100 {
-        if step < 75 {
-            water.add_spring(world, 21.0, 21.5, 2.2, 1.8, 0.08);
+    for step in 0..140 {
+        if step < 110 {
+            water.add_spring(world, 21.0, 21.5, 2.5, 2.8, 0.08);
         }
         let _ = water.step(world, 0.08, cfg);
     }
-    water.extract_mesh(0.025)
+    let mesh = water.extract_mesh(0.025);
+    (water, mesh)
 }
 
 fn water_vertex_rgb(depth: f32, velocity: [f32; 2]) -> [f32; 3] {
-    let depth_t = (depth / 2.2).clamp(0.0, 1.0);
+    let depth_t = (depth / 2.8).clamp(0.0, 1.0);
     let speed = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt();
     let foam = ((speed - 0.35) * 0.45).clamp(0.0, 0.45);
     let base = [
-        0.24 + (0.08 - 0.24) * depth_t,
-        0.78 + (0.38 - 0.78) * depth_t,
-        0.88 + (0.68 - 0.88) * depth_t,
+        0.16 + (0.04 - 0.16) * depth_t,
+        0.76 + (0.34 - 0.76) * depth_t,
+        0.92 + (0.72 - 0.92) * depth_t,
     ];
     [
-        base[0] + (0.92 - base[0]) * foam,
-        base[1] + (0.97 - base[1]) * foam,
+        base[0] + (0.94 - base[0]) * foam,
+        base[1] + (0.98 - base[1]) * foam,
         base[2] + (1.00 - base[2]) * foam,
     ]
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
 fn write_html_viewer(
     path: &Path,
     mesh: &MeshBuffer,
+    water_field: &WaterField,
     water_mesh: &WaterMeshBuffer,
     stats: &ShowcaseStats,
 ) {
@@ -427,6 +438,33 @@ fn write_html_viewer(
             widata.push(',');
         }
         let _ = write!(widata, "{idx}");
+    }
+
+    // Compact wet column spans [cx, cz, y_bot, y_top] for live cutaway cross-section volume caps.
+    let mut wspans = String::new();
+    let (ox, oz) = water_field.origin();
+    let (w_cols, l_cols) = water_field.dims();
+    for lz in 0..l_cols {
+        let cz = oz + lz as i32;
+        for lx in 0..w_cols {
+            let cx = ox + lx as i32;
+            let spans = [
+                water_field
+                    .water_surface_y(cx, cz)
+                    .map(|top| (top - water_field.depth_at(cx, cz), top)),
+                water_field
+                    .cave_water_surface_y(cx, cz)
+                    .map(|top| (top - water_field.cave_depth_at(cx, cz), top)),
+            ];
+            for (y_bot, y_top) in spans.into_iter().flatten() {
+                if y_top - y_bot >= 0.05 {
+                    if !wspans.is_empty() {
+                        wspans.push(',');
+                    }
+                    let _ = write!(wspans, "{cx},{cz},{y_bot:.3},{y_top:.3}");
+                }
+            }
+        }
     }
 
     let mut legend_html = String::new();
@@ -786,12 +824,14 @@ gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, IDATA, gl.STATIC_DRAW);
 const WATER_Y = {water_level};
 const WVDATA = new Float32Array([{wvdata}]);
 const WIDATA = new Uint32Array([{widata}]);
+const WSPANS = [{wspans}];
 const waterVbo = gl.createBuffer();
 gl.bindBuffer(gl.ARRAY_BUFFER, waterVbo);
 gl.bufferData(gl.ARRAY_BUFFER, WVDATA, gl.STATIC_DRAW);
 const waterIbo = gl.createBuffer();
 gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, waterIbo);
 gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, WIDATA, gl.STATIC_DRAW);
+const waterCapVbo = gl.createBuffer();
 
 const stride = 9 * 4;
 const aPos = gl.getAttribLocation(prog, 'aPos');
@@ -989,6 +1029,48 @@ function draw() {{
     bindAttribs(waterVbo);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, waterIbo);
     gl.drawElements(gl.TRIANGLES, WIDATA.length, gl.UNSIGNED_INT, 0);
+
+    const cxLim = parseFloat(clipXEl.value);
+    const czLim = parseFloat(clipZEl.value);
+    if (czLim < 32.0 || cxLim < 32.0) {{
+      const cap = [];
+      const cs = 0.5;
+      const czIdx = Math.floor((czLim - 0.01) / cs);
+      const cxIdx = Math.floor((cxLim - 0.01) / cs);
+      for (let i = 0; i < WSPANS.length; i += 4) {{
+        const cx = WSPANS[i], cz = WSPANS[i+1], yb = WSPANS[i+2], yt = WSPANS[i+3];
+        if (czLim < 32.0 && cz === czIdx && cx * cs < cxLim) {{
+          const x0 = cx * cs, x1 = x0 + cs, zc = czLim - 0.01;
+          cap.push(
+            x0, yb, zc, 0, 0, 1, 0.05, 0.42, 0.78,
+            x1, yb, zc, 0, 0, 1, 0.05, 0.42, 0.78,
+            x1, yt, zc, 0, 0, 1, 0.18, 0.74, 0.92,
+            x0, yb, zc, 0, 0, 1, 0.05, 0.42, 0.78,
+            x1, yt, zc, 0, 0, 1, 0.18, 0.74, 0.92,
+            x0, yt, zc, 0, 0, 1, 0.18, 0.74, 0.92,
+          );
+        }}
+        if (cxLim < 32.0 && cx === cxIdx && cz * cs < czLim) {{
+          const z0 = cz * cs, z1 = z0 + cs, xc = cxLim - 0.01;
+          cap.push(
+            xc, yb, z0, 1, 0, 0, 0.05, 0.42, 0.78,
+            xc, yb, z1, 1, 0, 0, 0.05, 0.42, 0.78,
+            xc, yt, z1, 1, 0, 0, 0.18, 0.74, 0.92,
+            xc, yb, z0, 1, 0, 0, 0.05, 0.42, 0.78,
+            xc, yt, z1, 1, 0, 0, 0.18, 0.74, 0.92,
+            xc, yt, z0, 1, 0, 0, 0.18, 0.74, 0.92,
+          );
+        }}
+      }}
+      if (cap.length > 0) {{
+        gl.uniform1f(uAlpha, 0.78);
+        gl.bindBuffer(gl.ARRAY_BUFFER, waterCapVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(cap), gl.DYNAMIC_DRAW);
+        bindAttribs(waterCapVbo);
+        gl.drawArrays(gl.TRIANGLES, 0, cap.length / 9);
+      }}
+    }}
+
     gl.depthMask(true);
     gl.disable(gl.BLEND);
   }}
@@ -1013,6 +1095,7 @@ resize();
         idata = idata,
         wvdata = wvdata,
         widata = widata,
+        wspans = wspans,
     );
 
     fs::write(path, html).expect("failed to write HTML viewer");
