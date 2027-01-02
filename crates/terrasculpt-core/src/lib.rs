@@ -5,6 +5,7 @@
 //! overhangs, and localized soil mechanics without dense 3D voxel grids.
 
 pub mod column;
+pub mod erosion;
 pub mod material;
 pub mod math;
 pub mod mechanics;
@@ -17,6 +18,7 @@ pub mod water;
 pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
+pub use erosion::{HydraulicErosionConfig, HydraulicErosionField, HydraulicErosionReport};
 pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
 pub use math::{Vec3, fbm_2d, value_noise_2d};
 pub use mechanics::{

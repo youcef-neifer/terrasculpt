@@ -45,7 +45,7 @@ Work is delivered iteratively through small, focused GitHub issues and pull requ
 *Goal: Let water and gravity naturally carve valleys, gullies, riverbeds, alluvial fans, and weathered cliffs across multi-strata geology.*
 
 - [x] **3.1 — Material Erodibility & Sediment Mapping**: Extend `MaterialProperties` with `erodibility`, `dissolution_rate`, `deposition_rate`, and `sediment_material` (e.g., eroded rock → gravel/sand; eroded soil → alluvium/silt).
-- [ ] **3.2 — Flux-Driven Hydraulic Erosion & Sediment Transport**: Coupled to Phase 2's shallow-water velocity field: erode top strata by material hardness, advect suspended sediment downstream, and deposit alluvial fans where flow slows or pools.
+- [x] **3.2 — Flux-Driven Hydraulic Erosion & Sediment Transport**: Coupled to Phase 2's shallow-water velocity field: erode top strata by material hardness, advect suspended sediment downstream, and deposit alluvial fans where flow slows or pools.
 - [ ] **3.3 — Interactive Droplet Erosion Brush**: Fast Lagrangian raindrop erosion pass for carving alpine ridges, rills, and canyons in milliseconds on CPU.
 - [ ] **3.4 — Wet Thermal Weathering & Bank Undercutting**: High-velocity flow and saturated banks undercut cliffs and cave walls, coupling directly into TerraSculpt's overhang collapse and talus rubble spreading.
 
