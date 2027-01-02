@@ -581,6 +581,19 @@ fn emit_horizontal_face<S: MeshSink + ?Sized>(
     }
 }
 
+/// Returns the material of the contiguous stratum directly beneath `horizon_y`
+/// in `col` if it differs from `material`.
+fn underlying_stratum_material(
+    col: &ColumnStack,
+    horizon_y: f32,
+    material: MaterialId,
+) -> Option<MaterialId> {
+    col.intervals()
+        .iter()
+        .find(|iv| (iv.y_max - horizon_y).abs() <= INTERVAL_EPSILON && iv.material != material)
+        .map(|iv| iv.material)
+}
+
 /// Geometry descriptor for one of the 4 vertical column edges.
 struct SideEdge {
     p_a: [f32; 2],
@@ -658,6 +671,16 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
         },
     ];
 
+    let lower_material = world
+        .column(cx, cz)
+        .and_then(|col| underlying_stratum_material(col, y_min, material));
+    let upper_material = world.column(cx, cz).and_then(|col| {
+        col.intervals()
+            .iter()
+            .find(|iv| (iv.y_min - y_max).abs() <= INTERVAL_EPSILON && iv.material != material)
+            .map(|iv| iv.material)
+    });
+
     for (edge, neighbor) in edges.iter().zip(neighbors) {
         emit_side_faces(y_min, y_max, neighbor, scratch, |s0, s1| {
             emit_stitched_side_quad(
@@ -671,6 +694,7 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
                 s0,
                 s1,
                 material,
+                (lower_material, upper_material),
                 top_hs,
                 bot_hs,
                 config,
@@ -681,7 +705,11 @@ fn emit_column_side_faces<S: MeshSink + ?Sized>(
 
 /// Emits a single vertical side quad for exposed span `[s0, s1]`, applying
 /// smooth-mode micro-step suppression and corner height stitching.
-#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
     world: &TerrainWorld,
     sink: &mut S,
@@ -693,10 +721,12 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
     s0: f32,
     s1: f32,
     material: MaterialId,
+    adjacent_materials: (Option<MaterialId>, Option<MaterialId>),
     top_hs: Option<[f32; 4]>,
     bot_hs: Option<[f32; 4]>,
     config: MeshingConfig,
 ) {
+    let (lower_material, upper_material) = adjacent_materials;
     let [xa, za] = edge.p_a;
     let [xb, zb] = edge.p_b;
 
@@ -737,6 +767,17 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         && closest_exposed_elevation(ncol, s1, INTERVAL_EPSILON * 10.0, false).is_some()
     {
         sample_edge_heights(world, edge, s1, config.stitch_threshold, false)
+    } else if (iv_y_max - s1).abs() <= INTERVAL_EPSILON
+        && s1 > INTERVAL_EPSILON
+        && let Some(upper_mat) = upper_material
+    {
+        sample_seam_edge_heights(
+            world,
+            edge,
+            s1,
+            (material, upper_mat),
+            config.stitch_threshold,
+        )
     } else {
         (s1, s1)
     };
@@ -749,6 +790,17 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         && closest_exposed_elevation(ncol, s0, INTERVAL_EPSILON * 10.0, true).is_some()
     {
         sample_edge_heights(world, edge, s0, config.stitch_threshold, true)
+    } else if (s0 - iv_y_min).abs() <= INTERVAL_EPSILON
+        && s0 > INTERVAL_EPSILON
+        && let Some(lower_mat) = lower_material
+    {
+        sample_seam_edge_heights(
+            world,
+            edge,
+            s0,
+            (lower_mat, material),
+            config.stitch_threshold,
+        )
     } else {
         (s0, s0)
     };
@@ -786,12 +838,19 @@ fn emit_stitched_side_quad<S: MeshSink + ?Sized>(
         return;
     }
 
+    let pinch_below = if at_top {
+        lower_material.map(|m| (iv_y_min, m))
+    } else {
+        None
+    };
+
     push_smoothed_side_quad(
         world,
         sink,
         edge,
         [y0_a, y0_b, y1_b, y1_a],
         material,
+        pinch_below,
         config,
     );
 }
@@ -906,6 +965,88 @@ fn sample_edge_heights(
     )
 }
 
+fn sample_seam_edge_heights(
+    world: &TerrainWorld,
+    edge: &SideEdge,
+    reference_y: f32,
+    seam_mats: (MaterialId, MaterialId),
+    stitch_threshold: f32,
+) -> (f32, f32) {
+    (
+        sample_smooth_seam_height(
+            world,
+            edge.v_a.0,
+            edge.v_a.1,
+            reference_y,
+            seam_mats,
+            stitch_threshold,
+        ),
+        sample_smooth_seam_height(
+            world,
+            edge.v_b.0,
+            edge.v_b.1,
+            reference_y,
+            seam_mats,
+            stitch_threshold,
+        ),
+    )
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn sample_smooth_seam_height(
+    world: &TerrainWorld,
+    vx: i32,
+    vz: i32,
+    reference_y: f32,
+    seam_mats: (MaterialId, MaterialId),
+    stitch_threshold: f32,
+) -> f32 {
+    let thresh = stitch_threshold.max(0.0);
+    let (lower_mat, upper_mat) = seam_mats;
+    let mut candidates: Vec<f32> = Vec::with_capacity(8);
+    for (cx, cz) in [(vx - 1, vz - 1), (vx, vz - 1), (vx - 1, vz), (vx, vz)] {
+        let Some(col) = world.column(cx, cz) else {
+            continue;
+        };
+        let ivs = col.intervals();
+        for (idx, iv) in ivs.iter().enumerate() {
+            if let Some(next) = ivs.get(idx + 1)
+                && (next.y_min - iv.y_max) <= INTERVAL_EPSILON
+                && iv.material == lower_mat
+                && next.material == upper_mat
+            {
+                candidates.push(iv.y_max);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return reference_y;
+    }
+    candidates.sort_unstable_by(f32::total_cmp);
+    let mut best_idx: Option<usize> = None;
+    let mut best_diff = thresh;
+    for (i, &y) in candidates.iter().enumerate() {
+        let diff = (y - reference_y).abs();
+        if diff <= best_diff {
+            best_diff = diff;
+            best_idx = Some(i);
+        }
+    }
+    let Some(anchor) = best_idx else {
+        return reference_y;
+    };
+    let mut lo = anchor;
+    while lo > 0 && (candidates[lo] - candidates[lo - 1]) <= thresh {
+        lo -= 1;
+    }
+    let mut hi = anchor;
+    while hi + 1 < candidates.len() && (candidates[hi + 1] - candidates[hi]) <= thresh {
+        hi += 1;
+    }
+    let slice = &candidates[lo..=hi];
+    slice.iter().sum::<f32>() / slice.len() as f32
+}
+
 /// Emits a vertical side quad with grid-aligned watertight XZ corners and
 /// smooth per-vertex horizontal normals.
 fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
@@ -914,6 +1055,7 @@ fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
     edge: &SideEdge,
     ys: [f32; 4],
     material: MaterialId,
+    pinch_below: Option<(f32, MaterialId)>,
     config: MeshingConfig,
 ) {
     let [xa, za] = edge.p_a;
@@ -947,7 +1089,18 @@ fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
         [edge.normal; 4]
     };
 
-    sink.push_smooth_quad(
+    let mut bm = [material; 4];
+    let mut bw = [0.0_f32; 4];
+    if let Some((horizon_y, lower_mat)) = pinch_below {
+        for k in 0..4 {
+            if ys[k] < horizon_y - INTERVAL_EPSILON {
+                bm[k] = lower_mat;
+                bw[k] = 1.0;
+            }
+        }
+    }
+
+    sink.push_blended_quad(
         [
             [xa, y0_a, za],
             [xb, y0_b, zb],
@@ -956,6 +1109,8 @@ fn push_smoothed_side_quad<S: MeshSink + ?Sized>(
         ],
         normals,
         material,
+        bm,
+        bw,
     );
 }
 
@@ -2659,6 +2814,81 @@ mod tests {
             interior_wall_verts.len(),
             0,
             "bridged multi-strata rim should emit zero interior side-wall teeth, got {interior_wall_verts:?}"
+        );
+    }
+
+    #[test]
+    fn pinched_rim_topsoil_blends_to_underlying_stratum() {
+        let mut world = TerrainWorld::default();
+        // Column (4, 4): clay [0..15.0] + thin topsoil [15.0..15.6].
+        {
+            let col = world.column_mut(4, 4);
+            col.insert_material(0.0, 15.0, presets::CLAY);
+            col.insert_material(15.0, 15.6, presets::TOPSOIL);
+        }
+        // Sheer pit on +X (5, 4) at y = 10.0 emits a vertical side wall on x = 5,
+        // while (4, 5) and (5, 5) at y = 14.0 pull corner (5, 5) below y = 15.0.
+        world
+            .column_mut(5, 4)
+            .insert_material(0.0, 10.0, presets::CLAY);
+        world
+            .column_mut(4, 5)
+            .insert_material(0.0, 14.0, presets::CLAY);
+        world
+            .column_mut(5, 5)
+            .insert_material(0.0, 14.0, presets::CLAY);
+
+        let mesh = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+
+        let pinched_wall: Vec<&MeshVertex> = mesh
+            .vertices
+            .iter()
+            .filter(|v| {
+                v.normal[1].abs() < 0.1
+                    && v.material == presets::TOPSOIL
+                    && v.position[1] < 15.0 - INTERVAL_EPSILON
+                    && (v.position[0] - 5.0).abs() < 0.01
+                    && (v.position[2] - 5.0).abs() < 0.01
+            })
+            .collect();
+        assert_ne!(
+            pinched_wall.len(),
+            0,
+            "expected pinched vertical topsoil side-wall vertex"
+        );
+        assert!(
+            pinched_wall
+                .iter()
+                .all(|v| v.blend_material == presets::CLAY && (v.blend_weight - 1.0).abs() < 1e-4),
+            "pinched vertical topsoil wall vertices below y=15.0 must blend 100% into CLAY: {pinched_wall:?}"
+        );
+    }
+
+    #[test]
+    fn smooth_mode_interpolates_interior_stratum_seams_across_columns() {
+        let mut world = TerrainWorld::default();
+        // Two adjacent cliff columns with sloping clay/topsoil horizon (14.0 -> 15.0)
+        // facing an open pit at z = 5.
+        {
+            let c0 = world.column_mut(4, 4);
+            c0.insert_material(0.0, 14.0, presets::CLAY);
+            c0.insert_material(14.0, 16.0, presets::TOPSOIL);
+        }
+        {
+            let c1 = world.column_mut(5, 4);
+            c1.insert_material(0.0, 15.0, presets::CLAY);
+            c1.insert_material(15.0, 17.0, presets::TOPSOIL);
+        }
+
+        let seam_y =
+            sample_smooth_seam_height(&world, 5, 5, 14.0, (presets::CLAY, presets::TOPSOIL), 2.0);
+        assert!(
+            (seam_y - 14.5).abs() < 1e-4,
+            "shared clay/topsoil seam corner should average to 14.5, got {seam_y}"
         );
     }
 }
