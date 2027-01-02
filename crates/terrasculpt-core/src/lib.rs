@@ -13,6 +13,7 @@ pub mod query;
 pub mod sculpt;
 pub mod sdf;
 pub mod surface_nets;
+pub mod water;
 pub mod world;
 
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
@@ -39,6 +40,7 @@ pub use sdf::{
     column_signed_distance, sample_sdf, sample_sdf_gradient, sample_sdf_material,
 };
 pub use surface_nets::extract_chunk_surface_nets_with_scratch;
+pub use water::{WaterField, WaterSimConfig, WaterStepReport};
 pub use world::{CHUNK_SIZE, Chunk, ChunkCoord, TerrainWorld};
 
 /// Returns the crate semantic version string.
