@@ -448,6 +448,410 @@ impl HydraulicErosionField {
     }
 }
 
+/// Configuration parameters for the interactive Lagrangian raindrop erosion
+/// brush ([`erode_droplets`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DropletErosionConfig {
+    /// Directional inertia in `[0.0, 0.99]` controlling how smoothly raindrops
+    /// bend around ridges (default `0.15`).
+    pub inertia: f32,
+    /// Sediment carrying capacity multiplier (default `4.0`).
+    pub sediment_capacity: f32,
+    /// Minimum slope used when computing transport capacity (default `0.01`).
+    pub min_slope: f32,
+    /// Fraction of excess capacity eroded per step in `[0.0, 1.0]` (default `0.30`).
+    pub erode_speed: f32,
+    /// Fraction of excess sediment deposited per step in `[0.0, 1.0]` (default `0.30`).
+    pub deposit_speed: f32,
+    /// Fractional water loss per step due to evaporation in `[0.0, 1.0]` (default `0.02`).
+    pub evaporate_speed: f32,
+    /// Gravitational acceleration along slopes (default `4.0`).
+    pub gravity: f32,
+    /// Initial droplet water volume (default `1.0`).
+    pub initial_water: f32,
+    /// Initial droplet speed (default `1.0`).
+    pub initial_speed: f32,
+    /// Maximum advection steps per droplet (default `48`).
+    pub max_lifetime: u32,
+    /// Soft erosion brush radius in grid cells (default `2`).
+    pub erode_radius: i32,
+    /// Deterministic PRNG seed for reproducible droplet spawning (default `0x5EED_CAFE`).
+    pub seed: u64,
+}
+
+impl Default for DropletErosionConfig {
+    fn default() -> Self {
+        Self {
+            inertia: 0.15,
+            sediment_capacity: 4.0,
+            min_slope: 0.01,
+            erode_speed: 0.30,
+            deposit_speed: 0.30,
+            evaporate_speed: 0.02,
+            gravity: 4.0,
+            initial_water: 1.0,
+            initial_speed: 1.0,
+            max_lifetime: 48,
+            erode_radius: 2,
+            seed: 0x5EED_CAFE,
+        }
+    }
+}
+
+/// Summary statistics returned by [`erode_droplets`] and
+/// [`erode_droplets_with_moisture`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DropletErosionReport {
+    /// Number of droplets spawned and simulated.
+    pub droplets_simulated: usize,
+    /// Total advection steps executed across all droplets.
+    pub total_steps: usize,
+    /// Total solid terrain volume eroded by droplets.
+    pub eroded_volume: f32,
+    /// Total sediment volume deposited back onto the terrain.
+    pub deposited_volume: f32,
+    /// Total number of column writes performed.
+    pub column_writes: usize,
+}
+
+/// Deterministic zero-dependency `SplitMix64` PRNG for droplet spawning.
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Returns a uniform float in `[0.0, 1.0)`.
+    #[allow(clippy::cast_precision_loss)]
+    fn next_f32(&mut self) -> f32 {
+        // Use top 24 bits for exact IEEE-754 f32 mantissa coverage.
+        ((self.next_u64() >> 40) as f32) * (1.0 / 16_777_216.0)
+    }
+}
+
+/// Bilinearly samples `(height, grad_x, grad_z)` in column-center coordinates
+/// `(gx, gz)` where column `(cx, cz)` sits at `(cx, cz)`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn sample_height_and_grad(world: &TerrainWorld, gx: f32, gz: f32) -> Option<(f32, f32, f32)> {
+    let ix = gx.floor() as i32;
+    let iz = gz.floor() as i32;
+    let u = gx - ix as f32;
+    let v = gz - iz as f32;
+
+    let h00 = world.column(ix, iz)?.intervals().last()?.y_max;
+    let h10 = world.column(ix + 1, iz)?.intervals().last()?.y_max;
+    let h01 = world.column(ix, iz + 1)?.intervals().last()?.y_max;
+    let h11 = world.column(ix + 1, iz + 1)?.intervals().last()?.y_max;
+
+    let grad_x = (h10 - h00) * (1.0 - v) + (h11 - h01) * v;
+    let grad_z = (h01 - h00) * (1.0 - u) + (h11 - h10) * u;
+    let height =
+        h00 * (1.0 - u) * (1.0 - v) + h10 * u * (1.0 - v) + h01 * (1.0 - u) * v + h11 * u * v;
+    Some((height, grad_x, grad_z))
+}
+
+/// Deposits `amount` vertical thickness across the 4 bilinear neighbor columns.
+fn deposit_bilinear(
+    world: &mut TerrainWorld,
+    cell: (i32, i32),
+    uv: (f32, f32),
+    amount: f32,
+    mat: MaterialId,
+    report: &mut DropletErosionReport,
+) -> f32 {
+    let (ix, iz) = cell;
+    let (u, v) = uv;
+    let cell_area = world.cell_size() * world.cell_size();
+    let weights = [
+        (ix, iz, (1.0 - u) * (1.0 - v)),
+        (ix + 1, iz, u * (1.0 - v)),
+        (ix, iz + 1, (1.0 - u) * v),
+        (ix + 1, iz + 1, u * v),
+    ];
+    let mut actual_deposited = 0.0_f32;
+    for (cx, cz, w) in weights {
+        let delta = amount * w;
+        if delta <= INTERVAL_EPSILON {
+            continue;
+        }
+        let Some(top_y) = world
+            .column(cx, cz)
+            .and_then(|col| col.intervals().last())
+            .map(|iv| iv.y_max)
+        else {
+            continue;
+        };
+        world
+            .column_mut(cx, cz)
+            .insert_material(top_y, top_y + delta, mat);
+        actual_deposited += delta;
+        report.deposited_volume += delta * cell_area;
+        report.column_writes += 1;
+    }
+    actual_deposited
+}
+
+/// Erodes up to `amount` vertical thickness across a soft disk of radius
+/// `radius_cells` centered at `center`, respecting per-material erodibility,
+/// moisture weakening, and indestructible bedrock.
+#[allow(clippy::cast_precision_loss)]
+fn erode_disk(
+    world: &mut TerrainWorld,
+    center: (i32, i32),
+    radius_cells: i32,
+    amount: f32,
+    moisture: Option<&dyn MoistureField>,
+    report: &mut DropletErosionReport,
+) -> (f32, Option<MaterialId>) {
+    let (center_cx, center_cz) = center;
+    let r = radius_cells.clamp(0, 6);
+    let r_f = (r as f32) + 0.5;
+    let cs = world.cell_size();
+    let cell_area = cs * cs;
+
+    let mut weight_sum = 0.0_f32;
+    for dz in -r..=r {
+        for dx in -r..=r {
+            let dist = ((dx * dx + dz * dz) as f32).sqrt();
+            if dist < r_f {
+                weight_sum += r_f - dist;
+            }
+        }
+    }
+    if weight_sum <= 1e-6 {
+        return (0.0, None);
+    }
+
+    let mut total_eroded = 0.0_f32;
+    let mut best_eroded = 0.0_f32;
+    let mut dominant_mat = None;
+
+    for dz in -r..=r {
+        for dx in -r..=r {
+            let dist = ((dx * dx + dz * dz) as f32).sqrt();
+            if dist >= r_f {
+                continue;
+            }
+            let w = (r_f - dist) / weight_sum;
+            let cx = center_cx + dx;
+            let cz = center_cz + dz;
+
+            let Some(top_iv) = world
+                .column(cx, cz)
+                .and_then(|col| col.intervals().last().copied())
+            else {
+                continue;
+            };
+            let wet = moisture.map_or(0.0, |m| {
+                m.sample((cx as f32 + 0.5) * cs, top_iv.y_max, (cz as f32 + 0.5) * cs)
+            });
+            let Some((eff_erod, dissolution, weathered)) =
+                world.materials().get(top_iv.material).and_then(|props| {
+                    if props.is_indestructible() {
+                        None
+                    } else {
+                        Some((
+                            props.effective_erodibility(wet),
+                            props.dissolution_rate,
+                            world.materials().sediment_for(top_iv.material),
+                        ))
+                    }
+                })
+            else {
+                continue;
+            };
+            if eff_erod <= 0.0 || dissolution <= 0.0 {
+                continue;
+            }
+
+            let remove = (amount * w * eff_erod * dissolution).min(top_iv.thickness());
+            if remove <= INTERVAL_EPSILON {
+                continue;
+            }
+            let _ = world
+                .column_mut(cx, cz)
+                .carve_range(top_iv.y_max - remove, top_iv.y_max);
+            total_eroded += remove;
+            if remove > best_eroded {
+                best_eroded = remove;
+                dominant_mat = Some(weathered);
+            }
+            report.eroded_volume += remove * cell_area;
+            report.column_writes += 1;
+        }
+    }
+
+    (total_eroded, dominant_mat)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn simulate_single_droplet(
+    world: &mut TerrainWorld,
+    start: (f32, f32),
+    config: DropletErosionConfig,
+    moisture: Option<&dyn MoistureField>,
+    rng: &mut SplitMix64,
+    report: &mut DropletErosionReport,
+) {
+    let (mut gx, mut gz) = start;
+    let inertia = config.inertia.clamp(0.0, 0.99);
+    let min_slope = config.min_slope.clamp(1e-4, 1.0);
+    let cap_k = config.sediment_capacity.max(0.0);
+    let erode_speed = config.erode_speed.clamp(0.0, 1.0);
+    let deposit_speed = config.deposit_speed.clamp(0.0, 1.0);
+    let evap_speed = config.evaporate_speed.clamp(0.0, 1.0);
+    let gravity = config.gravity.max(0.0);
+
+    let (mut dir_x, mut dir_z) = (0.0_f32, 0.0_f32);
+    let mut speed = config.initial_speed.max(0.01);
+    let mut water = config.initial_water.max(0.01);
+    let mut sediment = 0.0_f32;
+    let mut carried_mat = presets::SAND;
+
+    for _ in 0..config.max_lifetime {
+        let Some((old_h, grad_x, grad_z)) = sample_height_and_grad(world, gx, gz) else {
+            break;
+        };
+        let (ix, iz) = (gx.floor() as i32, gz.floor() as i32);
+        let (u, v) = (gx - ix as f32, gz - iz as f32);
+
+        dir_x = dir_x * inertia - grad_x * (1.0 - inertia);
+        dir_z = dir_z * inertia - grad_z * (1.0 - inertia);
+        let len = (dir_x * dir_x + dir_z * dir_z).sqrt();
+        if len < 1e-6 {
+            let angle = rng.next_f32() * std::f32::consts::TAU;
+            (dir_x, dir_z) = (angle.cos(), angle.sin());
+        } else {
+            (dir_x, dir_z) = (dir_x / len, dir_z / len);
+        }
+
+        let (next_gx, next_gz) = (gx + dir_x, gz + dir_z);
+        let Some((new_h, _, _)) = sample_height_and_grad(world, next_gx, next_gz) else {
+            break;
+        };
+
+        report.total_steps += 1;
+        let delta_h = new_h - old_h;
+        let capacity = (-delta_h).max(min_slope) * speed * water * cap_k;
+
+        if sediment > capacity || delta_h > 0.0 {
+            let to_deposit = if delta_h > 0.0 {
+                delta_h.min(sediment)
+            } else {
+                (sediment - capacity) * deposit_speed
+            };
+            let placed = deposit_bilinear(world, (ix, iz), (u, v), to_deposit, carried_mat, report);
+            sediment = (sediment - placed).max(0.0);
+        } else {
+            let to_erode = ((capacity - sediment) * erode_speed).min(-delta_h);
+            if to_erode > INTERVAL_EPSILON {
+                let center = (gx.round() as i32, gz.round() as i32);
+                let (removed, mat_opt) = erode_disk(
+                    world,
+                    center,
+                    config.erode_radius,
+                    to_erode,
+                    moisture,
+                    report,
+                );
+                if let Some(m) = mat_opt
+                    && (sediment <= INTERVAL_EPSILON || removed >= sediment)
+                {
+                    carried_mat = m;
+                }
+                sediment += removed;
+            }
+        }
+
+        (gx, gz) = (next_gx, next_gz);
+        speed = (speed * speed + (-delta_h).max(0.0) * gravity).sqrt();
+        water *= 1.0 - evap_speed;
+        if water < 1e-4 {
+            break;
+        }
+    }
+
+    if sediment > INTERVAL_EPSILON {
+        let (ix, iz) = (gx.floor() as i32, gz.floor() as i32);
+        let uv = (
+            (gx - ix as f32).clamp(0.0, 1.0),
+            (gz - iz as f32).clamp(0.0, 1.0),
+        );
+        let _ = deposit_bilinear(world, (ix, iz), uv, sediment, carried_mat, report);
+    }
+}
+
+/// Interactive Lagrangian raindrop erosion brush that spawns `droplet_count`
+/// deterministic raindrops inside the world-space disk `(center_x, center_z, spawn_radius)`
+/// to carve alpine gullies, rills, and alluvial aprons in milliseconds on CPU.
+pub fn erode_droplets(
+    world: &mut TerrainWorld,
+    center_x: f32,
+    center_z: f32,
+    spawn_radius: f32,
+    droplet_count: usize,
+    config: DropletErosionConfig,
+) -> DropletErosionReport {
+    erode_droplets_with_moisture(
+        world,
+        center_x,
+        center_z,
+        spawn_radius,
+        droplet_count,
+        config,
+        None,
+    )
+}
+
+/// Same as [`erode_droplets`], optionally sampling a [`MoistureField`] so
+/// saturated slopes erode faster via [`crate::material::MaterialProperties::effective_erodibility`].
+pub fn erode_droplets_with_moisture(
+    world: &mut TerrainWorld,
+    center_x: f32,
+    center_z: f32,
+    spawn_radius: f32,
+    droplet_count: usize,
+    config: DropletErosionConfig,
+    moisture: Option<&dyn MoistureField>,
+) -> DropletErosionReport {
+    let mut report = DropletErosionReport::default();
+    if droplet_count == 0
+        || !center_x.is_finite()
+        || !center_z.is_finite()
+        || !spawn_radius.is_finite()
+        || spawn_radius < 0.0
+    {
+        return report;
+    }
+
+    let cs = world.cell_size().max(1e-3);
+    let mut rng = SplitMix64::new(config.seed);
+
+    for _ in 0..droplet_count {
+        let angle = rng.next_f32() * std::f32::consts::TAU;
+        let dist = rng.next_f32().sqrt() * spawn_radius;
+        let wx = center_x + angle.cos() * dist;
+        let wz = center_z + angle.sin() * dist;
+        let start = (wx / cs - 0.5, wz / cs - 0.5);
+
+        simulate_single_droplet(world, start, config, moisture, &mut rng, &mut report);
+        report.droplets_simulated += 1;
+    }
+
+    report
+}
+
 #[cfg(test)]
 #[allow(clippy::cast_precision_loss)]
 mod tests {
@@ -660,6 +1064,101 @@ mod tests {
             basin_top,
             presets::SAND,
             "weathered limestone should deposit as alluvial SAND"
+        );
+    }
+
+    fn build_conical_hill(material: MaterialId) -> TerrainWorld {
+        let mut world =
+            TerrainWorld::new(1.0, crate::material::MaterialRegistry::with_earth_presets());
+        for z in 0..24 {
+            for x in 0..24 {
+                let dx = (x as f32) - 11.5;
+                let dz = (z as f32) - 11.5;
+                let r = (dx * dx + dz * dz).sqrt();
+                let h = (14.0 - r * 0.8).max(4.0);
+                let col = world.column_mut(x, z);
+                col.insert_material(0.0, 2.0, presets::BEDROCK);
+                col.insert_material(2.0, h, material);
+            }
+        }
+        world
+    }
+
+    #[test]
+    fn droplet_brush_is_deterministic_and_carves_hill_into_apron() {
+        let mut w1 = build_conical_hill(presets::SAND);
+        let mut w2 = build_conical_hill(presets::SAND);
+        let before_solid = solid_volume(&w1, 24, 24);
+        let peak_before = w1.column(11, 11).unwrap().intervals().last().unwrap().y_max;
+
+        let cfg = DropletErosionConfig {
+            seed: 42,
+            ..DropletErosionConfig::default()
+        };
+        let r1 = erode_droplets(&mut w1, 12.0, 12.0, 5.0, 350, cfg);
+        let r2 = erode_droplets(&mut w2, 12.0, 12.0, 5.0, 350, cfg);
+
+        assert_eq!(r1, r2, "same seed must produce identical erosion reports");
+        assert_eq!(r1.droplets_simulated, 350);
+        assert!(r1.eroded_volume > 0.5, "droplets should carve sandy hill");
+        assert!(
+            r1.deposited_volume > 0.2,
+            "droplets should deposit eroded sediment in lower apron"
+        );
+
+        let peak_after = w1.column(11, 11).unwrap().intervals().last().unwrap().y_max;
+        assert!(peak_after < peak_before, "hill summit should wear down");
+
+        let after_solid = solid_volume(&w1, 24, 24);
+        let net_delta = (before_solid - after_solid) - (r1.eroded_volume - r1.deposited_volume);
+        assert!(
+            net_delta.abs() < 5e-2,
+            "reported eroded/deposited volumes must match actual solid volume change (err={net_delta})"
+        );
+    }
+
+    #[test]
+    fn droplet_brush_respects_material_hardness_bedrock_and_weathers_limestone() {
+        let mut sand_world = build_conical_hill(presets::SAND);
+        let mut limestone_world = build_conical_hill(presets::LIMESTONE);
+        let mut bedrock_world = build_conical_hill(presets::BEDROCK);
+
+        let cfg = DropletErosionConfig {
+            seed: 99,
+            ..DropletErosionConfig::default()
+        };
+        let r_sand = erode_droplets(&mut sand_world, 12.0, 12.0, 4.5, 250, cfg);
+        let r_lime = erode_droplets(&mut limestone_world, 12.0, 12.0, 4.5, 250, cfg);
+        let r_bed = erode_droplets(&mut bedrock_world, 12.0, 12.0, 4.5, 250, cfg);
+
+        assert!(
+            r_sand.eroded_volume > r_lime.eroded_volume * 2.0,
+            "sand ({}) should erode faster than limestone ({})",
+            r_sand.eroded_volume,
+            r_lime.eroded_volume
+        );
+        assert!(
+            r_bed.eroded_volume.abs() < f32::EPSILON,
+            "bedrock hill must not erode"
+        );
+
+        // At least one lower-apron column on the limestone hill should now have
+        // weathered SAND deposited on top of limestone.
+        let mut found_sand_apron = false;
+        for z in 0..24 {
+            for x in 0..24 {
+                if let Some(top) = limestone_world
+                    .column(x, z)
+                    .and_then(|c| c.intervals().last())
+                    && top.material == presets::SAND
+                {
+                    found_sand_apron = true;
+                }
+            }
+        }
+        assert!(
+            found_sand_apron,
+            "eroded limestone should deposit weathered SAND on the lower apron"
         );
     }
 }
