@@ -13,26 +13,42 @@ Most real-time diggable terrain engines force a choice between **flat 2D heightm
 
 TerraSculpt bridges that gap by combining:
 
-- **Compact 2.5D Layered Material Interval Stacks (`O(X · Z · K)` RAM)** — 10–50× smaller memory footprint than dense 3D voxel grids, with native geological strata, caves, tunnels, and overhangs.
-- **Geotechnical & Hydrological Realism** — moisture-aware angle-of-repose slumping, structural overhang collapse with talus rubble spreading, and an upcoming roadmap for **realistic shallow-water flow, aquifer seepage, cave flooding, and multi-strata hydraulic erosion**.
-- **True 3D Surface Quality Without 3D Voxel Bloat** — moving from smoothed 2.5D meshing with watertight Taubin fairing toward an **on-the-fly 3D Surface Nets isosurface mesher** directly over 2.5D interval stacks.
+- **Compact 2.5D Layered Material Interval Stacks (`O(X · Z · K)` RAM)** — **35.7× smaller memory footprint** than dense 3D voxel grids at `1 km × 1 km × 256 m` (`0.5 m` cell), with native geological strata, caves, tunnels, and overhangs.
+- **Geotechnical, Hydrological & Erosion Realism** — moisture-aware angle-of-repose slumping, structural overhang collapse with talus rubble spreading, **coupled shallow-water pipe flow + porous Darcy aquifer + sinkhole/cave flooding + 3D volumetric water meshing**, and **multi-strata hydraulic, droplet, and bank-undercutting erosion**.
+- **True 3D Surface Quality Without 3D Voxel Bloat** — **On-the-Fly 3D Surface Nets isosurface meshing** (`1.97 ms/chunk`, `0` persistent 3D voxel RAM) directly over 2.5D interval stacks, alongside Smooth and Blocky modes.
 - **Zero-Dependency, CPU-Friendly Portability** — pure Rust core (`terrasculpt-core`) plus C/C++17 FFI (`terrasculpt-ffi`) that integrates cleanly into Unreal, Unity, Godot, Bevy, custom C++ engines, or headless servers.
 
 See [ROADMAP.md](ROADMAP.md) for the full phased v2.0 roadmap and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the technical specification.
 
 ## Latest Showcase Renders (9-Angle Diagnostic View)
 
-Rendered directly on CPU via `terrasculpt-core`'s zero-dependency headless PNG renderer (`examples/render_png.rs`):
+Rendered directly on CPU via `terrasculpt-core`'s zero-dependency headless PNG renderer (`examples/render_png.rs`) with `768×768` 3×3 PCF directional shadow mapping and procedural triplanar `fbm_2d` PBR micro-normals:
 
 ![TerraSculpt 9-Angle Diagnostic Contact Sheet](docs/images/showcase_contact_sheet.png)
 
 ## Current Capabilities
 
 - **Sculpting & mining brushes:** `RaiseBrush`, `DigBrush`, `FlattenBrush`, `SmoothBrush`, `DepositBrush`, `CarveSphere`, and `CarveCapsule` with hardness resistance and mass conservation.
-- **Moisture-aware geotechnical mechanics:** Localized angle-of-repose slumping (both open surface and underground cave floors), overhang structural collapse with talus cone rubble dispersion (`CollapseConfig::rubble_spread`), and an abstract `MoistureField` trait (`UniformMoisture`, `WaterTableMoisture`).
-- **High-quality smooth meshing & Chunk LOD:** `MeshExtractionMode::Smooth` with connected-component corner height clustering, curvature-aligned quad diagonals, global-ring vertical wall subdivision, watertight volume-preserving Taubin surface fairing (`fair_mesh_buffer` / `MeshingConfig::surface_smoothing`), horizontal XZ wall beveling (`wall_smoothing`), power-of-two Chunk LOD (`lod = 0..=4`) with mixed-LOD border skirts, and fBm-modulated secondary material blend weights.
-- **Interactive mobile-responsive showcase & headless CPU renderer:** Self-contained WebGL viewer (`examples/showcase.rs`) with touch orbit/pinch-zoom, cutaway sliders, and translucent water-table toggle, plus a zero-dependency headless CPU PNG renderer (`examples/render_png.rs`) supporting 9 camera presets, 3×3 contact sheets, and shaded/wireframe/normals diagnostic modes.
-- **Engine-agnostic C/C++17 integration:** Zero renderer/physics dependencies in `terrasculpt-core`, with full C ABI (`include/terrasculpt.h`) and header-only C++17 RAII (`include/terrasculpt.hpp`) parity.
+- **On-the-fly 3D Surface Nets & Chunk LOD:** Watertight 3D isosurface extraction directly over 2.5D interval stacks (`MeshExtractionMode::SurfaceNets`, `ChunkSdfGrid`) with continuous multi-strata material blending, plus Smooth/Blocky modes, Taubin surface fairing, and power-of-two Chunk LOD (`lod = 0..=4`) with border skirts.
+- **Coupled hydrology & 3D volumetric water:** Mass-conserving shallow-water virtual-pipe solver (`WaterField`), porous soil infiltration, conservative Darcy lateral aquifer seepage, natural spring emergence, sinkhole/cave-portal drainage & cavern flooding, and closed 3D volumetric Surface Nets water mesh extraction (`WaterField::extract_mesh`).
+- **Hydraulic & thermal erosion engine:** Per-material erodibility & weathered sediment mapping (`Limestone`/`Granite` → `Sand`), flux-driven hydraulic erosion & mass-conserving upwind sediment transport (`HydraulicErosionField`), deterministic interactive Lagrangian raindrop brush (`erode_droplets`), and wet river-bank undercutting coupled to overhang collapse (`step_coupled_erosion_and_mechanics`).
+- **Moisture-aware geotechnical mechanics:** Localized angle-of-repose slumping (open surface and underground cave floors), overhang structural collapse with talus cone rubble dispersion, and an abstract `MoistureField` trait (`UniformMoisture`, `WaterTableMoisture`, `WaterField`).
+- **Interactive showcase & headless CPU renderer:** Self-contained mobile-responsive WebGL viewer (`examples/showcase.rs`) with cutaway sliders, dynamic water cross-section caps, and PBR micro-normal shading, plus a zero-dependency headless CPU PNG renderer (`examples/render_png.rs`) with 3×3 PCF directional shadows and 9-angle contact sheets.
+- **Engine-agnostic C/C++17 integration:** Zero dependencies in `terrasculpt-core`, with C ABI (`include/terrasculpt.h`) and header-only C++17 RAII (`include/terrasculpt.hpp`) wrappers.
+
+## Single-Core CPU & Memory Benchmarks
+
+Reproducible zero-dependency benchmark suite (`cargo run --release -p terrasculpt-core --example bench_suite`):
+
+| Benchmark (Single CPU Core, Release Build) | TerraSculpt | Baseline / Notes |
+| :--- | :---: | :--- |
+| **Memory: `1 km × 1 km × 256 m` @ `0.5 m`** | **328.6 MB** | **11,718.8 MB** dense 3D voxels @ 6 B/voxel (**35.7× smaller**) |
+| **Memory: `64×64` showcase (`32³ m` @ `0.5 m`)** | **344.5 KB** | **1,536.0 KB** dense 3D voxels (**4.5× smaller**, avg 5.18 intervals/col) |
+| **On-the-Fly 3D Surface Nets Meshing** | **1.97 ms/chunk** | **1.30 M tris/sec**, 0 persistent 3D RAM |
+| **`CarveSphere` Sculpt (`r = 3.5 m`)** | **0.27 ms** | Local 2.5D interval CSG |
+| **`WaterField::step` (`64×64` full hydrology)** | **0.34 ms** | Shallow-water pipes + infiltration + Darcy aquifer + cave flooding |
+| **`WaterField::extract_mesh` (3D volumetric)** | **2.96 ms** | Closed 3D Surface Nets water surface & cavern pools |
+| **`HydraulicErosionField::step` (`64×64`)** | **0.24 ms** | Flux-driven erosion + mass-conserving upwind sediment transport |
 
 ## Quick Start
 
@@ -41,6 +57,9 @@ Rendered directly on CPU via `terrasculpt-core`'s zero-dependency headless PNG r
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Run the single-core CPU & memory benchmark suite
+cargo run --release -p terrasculpt-core --example bench_suite
 
 # Build and run the C++17 integration smoke test
 cargo build -p terrasculpt-ffi
@@ -54,7 +73,7 @@ cargo run --release -p terrasculpt-core --example showcase -- --out-dir target/s
 cargo run --release -p terrasculpt-core --example render_png -- --out-dir target/showcase/screenshots --contact-sheet --width 1440 --height 810
 ```
 
-Open `target/showcase/terrasculpt_viewer.html` in a browser (or serve `target/showcase` over HTTP) to inspect the terrain interactively with orbit/zoom controls, X/Z cutaway slice sliders, translucent water-table toggle, and procedural triplanar shading toggle.
+Open `target/showcase/terrasculpt_viewer.html` in a browser (or serve `target/showcase` over HTTP) to inspect the terrain interactively with orbit/zoom controls, X/Z cutaway slice sliders, translucent volumetric water toggle, and procedural triplanar PBR shading toggle.
 
 ## Roadmap & Project Status
 
