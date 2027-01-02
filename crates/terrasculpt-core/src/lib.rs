@@ -20,16 +20,19 @@ pub mod world;
 pub use column::{ColumnStack, INTERVAL_EPSILON, Interval, RemovedSlice};
 pub use erosion::{
     BankUndercutConfig, BankUndercutReport, CoupledErosionConfig, CoupledErosionReport,
-    DropletErosionConfig, DropletErosionReport, HydraulicErosionConfig, HydraulicErosionField,
-    HydraulicErosionReport, apply_bank_undercutting, erode_droplets, erode_droplets_with_moisture,
-    step_coupled_erosion_and_mechanics,
+    DropletErosionConfig, DropletErosionReport, ErosionTransportContext, ErosionTransportModel,
+    HydraulicErosionConfig, HydraulicErosionField, HydraulicErosionReport,
+    ShieldsShearTransportModel, StreamPowerCapacityModel, apply_bank_undercutting, erode_droplets,
+    erode_droplets_with_moisture, step_coupled_erosion_and_mechanics,
 };
 pub use material::{MaterialId, MaterialProperties, MaterialRegistry, presets};
 pub use math::{Vec3, fbm_2d, value_noise_2d};
 pub use mechanics::{
-    CollapseConfig, CollapseEvent, MechanicsHook, MechanicsReport, MoistureField,
-    NoopMechanicsHook, SlumpConfig, UniformMoisture, WaterTableMoisture, relax_slumping,
-    relax_slumping_with_moisture, resolve_overhang_collapse,
+    AngleOfReposeModel, CohesionSpanModel, CollapseConfig, CollapseEvent, MechanicsHook,
+    MechanicsReport, MohrCoulombSlopeModel, MoistureField, NoopMechanicsHook, OverburdenBeamModel,
+    OverhangStabilityContext, OverhangStabilityModel, SlopeStabilityContext, SlopeStabilityModel,
+    SlumpConfig, UniformMoisture, WaterTableMoisture, relax_slumping, relax_slumping_with_model,
+    relax_slumping_with_moisture, resolve_overhang_collapse, resolve_overhang_collapse_with_model,
     resolve_overhang_collapse_with_moisture, step_mechanics, step_mechanics_with_moisture,
 };
 pub use mesh::{
