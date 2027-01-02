@@ -8,6 +8,8 @@
 //! tunnel walls are extracted incrementally per [`ChunkCoord`] with exact
 //! neighbor subtraction across chunk borders.
 
+use std::collections::HashMap;
+
 use crate::column::{ColumnStack, INTERVAL_EPSILON};
 use crate::material::MaterialId;
 use crate::math::fbm_2d;
@@ -193,6 +195,9 @@ pub struct MeshingConfig {
     /// to vertical cave and cliff walls in [`MeshExtractionMode::Smooth`].
     /// `0.25` turns 90-degree diagonal staircases into straight 45-degree walls.
     pub wall_smoothing: f32,
+    /// Number of watertight volume-preserving Taubin surface fairing iterations
+    /// applied to extracted smooth chunk meshes (`0` disables fairing).
+    pub surface_smoothing: u8,
 }
 
 impl Default for MeshingConfig {
@@ -211,6 +216,7 @@ impl MeshingConfig {
             lod: 0,
             border_skirt_depth: 0.0,
             wall_smoothing: 0.0,
+            surface_smoothing: 0,
         }
     }
 
@@ -223,6 +229,7 @@ impl MeshingConfig {
             lod: 0,
             border_skirt_depth: 0.0,
             wall_smoothing: 0.25,
+            surface_smoothing: 0,
         }
     }
 
@@ -259,6 +266,14 @@ impl MeshingConfig {
         self
     }
 
+    /// Returns a copy of this configuration with `iterations` passes of
+    /// watertight volume-preserving Taubin surface fairing.
+    #[must_use]
+    pub const fn with_surface_smoothing(mut self, iterations: u8) -> Self {
+        self.surface_smoothing = iterations;
+        self
+    }
+
     /// Returns the column stride (`1, 2, 4, 8, or 16`) corresponding to `self.lod`.
     #[must_use]
     pub const fn lod_step(self) -> usize {
@@ -281,6 +296,7 @@ pub fn extract_chunk_mesh_buffer(world: &TerrainWorld, coord: ChunkCoord) -> Mes
 /// Extracts all exposed surfaces of `coord` into a newly allocated [`MeshBuffer`]
 /// using the specified [`MeshingConfig`].
 #[must_use]
+#[allow(clippy::cast_precision_loss)]
 pub fn extract_chunk_mesh_buffer_with_config(
     world: &TerrainWorld,
     coord: ChunkCoord,
@@ -288,7 +304,172 @@ pub fn extract_chunk_mesh_buffer_with_config(
 ) -> MeshBuffer {
     let mut buffer = MeshBuffer::new();
     extract_chunk_mesh_with_config(world, coord, config, &mut buffer);
+    if config.surface_smoothing > 0 && config.mode == MeshExtractionMode::Smooth {
+        let cell = world.cell_size();
+        let chunk_span = CHUNK_SIZE as f32 * cell;
+        let x0 = coord.x as f32 * chunk_span;
+        let z0 = coord.z as f32 * chunk_span;
+        fair_mesh_buffer(
+            &mut buffer,
+            ([x0, x0 + chunk_span], [z0, z0 + chunk_span]),
+            config.surface_smoothing,
+        );
+    }
     buffer
+}
+
+/// Applies `iterations` passes of watertight, volume-preserving Taubin
+/// (`lambda / mu`) surface fairing to `mesh`, smoothing 90-degree Manhattan
+/// staircase silhouettes on cliffs, sinkhole rims, and cavern interiors without
+/// opening tears or shrinking mountains.
+///
+/// Vertices lying on `pinned_bounds_xz` (`([min_x, max_x], [min_z, max_z])`)
+/// or on the `y = 0` bedrock plane remain strictly pinned so chunk borders and
+/// outer cutaway skirts stay razor-straight and seam-free.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
+pub fn fair_mesh_buffer(
+    mesh: &mut MeshBuffer,
+    pinned_bounds_xz: ([f32; 2], [f32; 2]),
+    iterations: u8,
+) {
+    if iterations == 0 || mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+        return;
+    }
+
+    let ([min_x, max_x], [min_z, max_z]) = pinned_bounds_xz;
+    let eps = 1e-3_f32;
+
+    // 1. Weld co-located vertex positions into canonical position IDs so every
+    //    incident quad/triangle moves in exact lockstep (watertight by construction).
+    let mut pos_map: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(mesh.vertices.len());
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(mesh.vertices.len() / 2);
+    let mut vertex_to_pos: Vec<usize> = Vec::with_capacity(mesh.vertices.len());
+
+    for v in &mesh.vertices {
+        let key = (
+            (f64::from(v.position[0]) * 1000.0).round() as i64,
+            (f64::from(v.position[1]) * 1000.0).round() as i64,
+            (f64::from(v.position[2]) * 1000.0).round() as i64,
+        );
+        let pid = *pos_map.entry(key).or_insert_with(|| {
+            let id = positions.len();
+            positions.push(v.position);
+            id
+        });
+        vertex_to_pos.push(pid);
+    }
+
+    let n_pos = positions.len();
+    let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n_pos];
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let a = vertex_to_pos[tri[0] as usize];
+        let b = vertex_to_pos[tri[1] as usize];
+        let c = vertex_to_pos[tri[2] as usize];
+        if a == b || b == c || c == a {
+            continue;
+        }
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if !neighbors[u].contains(&v) {
+                neighbors[u].push(v);
+            }
+            if !neighbors[v].contains(&u) {
+                neighbors[v].push(u);
+            }
+        }
+    }
+
+    let pinned: Vec<bool> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            neighbors[i].is_empty()
+                || p[0] <= min_x + eps
+                || p[0] >= max_x - eps
+                || p[2] <= min_z + eps
+                || p[2] >= max_z - eps
+                || p[1] <= eps
+        })
+        .collect();
+
+    // 2. Volume-preserving Taubin smoothing (shrink lambda=0.50, inflate mu=-0.53).
+    let mut scratch = positions.clone();
+    for _ in 0..iterations {
+        taubin_laplacian_pass(&positions, &neighbors, &pinned, 0.50, &mut scratch);
+        taubin_laplacian_pass(&scratch, &neighbors, &pinned, -0.53, &mut positions);
+    }
+
+    // 3. Write smoothed positions back to all mesh vertices.
+    for (v, &pid) in mesh.vertices.iter_mut().zip(&vertex_to_pos) {
+        v.position = positions[pid];
+    }
+
+    // 4. Recompute smooth area-weighted vertex normals for interior vertices.
+    let mut accum_normals: Vec<[f32; 3]> = vec![[0.0, 0.0, 0.0]; n_pos];
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let a = vertex_to_pos[tri[0] as usize];
+        let b = vertex_to_pos[tri[1] as usize];
+        let c = vertex_to_pos[tri[2] as usize];
+        let p0 = positions[a];
+        let p1 = positions[b];
+        let p2 = positions[c];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let fn_x = e1[1] * e2[2] - e1[2] * e2[1];
+        let fn_y = e1[2] * e2[0] - e1[0] * e2[2];
+        let fn_z = e1[0] * e2[1] - e1[1] * e2[0];
+        for pid in [a, b, c] {
+            accum_normals[pid][0] += fn_x;
+            accum_normals[pid][1] += fn_y;
+            accum_normals[pid][2] += fn_z;
+        }
+    }
+
+    for (v, &pid) in mesh.vertices.iter_mut().zip(&vertex_to_pos) {
+        if pinned[pid] {
+            continue;
+        }
+        let n = accum_normals[pid];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len > 1e-6 {
+            v.normal = [n[0] / len, n[1] / len, n[2] / len];
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn taubin_laplacian_pass(
+    src: &[[f32; 3]],
+    neighbors: &[Vec<usize>],
+    pinned: &[bool],
+    weight: f32,
+    dst: &mut [[f32; 3]],
+) {
+    for i in 0..src.len() {
+        if pinned[i] {
+            dst[i] = src[i];
+            continue;
+        }
+        let nbrs = &neighbors[i];
+        let mut avg = [0.0_f32; 3];
+        for &j in nbrs {
+            avg[0] += src[j][0];
+            avg[1] += src[j][1];
+            avg[2] += src[j][2];
+        }
+        let inv = 1.0 / nbrs.len() as f32;
+        avg[0] *= inv;
+        avg[1] *= inv;
+        avg[2] *= inv;
+        dst[i] = [
+            src[i][0] + weight * (avg[0] - src[i][0]),
+            src[i][1] + weight * (avg[1] - src[i][1]),
+            src[i][2] + weight * (avg[2] - src[i][2]),
+        ];
+    }
 }
 
 /// Extracts all exposed top surfaces, cave ceilings, cliff walls, and cave
@@ -3067,6 +3248,80 @@ mod tests {
             assert!(
                 shared_edge_ys.iter().any(|&y| (y - expected).abs() < 1e-3),
                 "expected subdivided ring elevation {expected}, got {shared_edge_ys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn taubin_surface_fairing_rounds_staircase_cave_walls_and_pins_chunk_borders() {
+        let mut world = TerrainWorld::default();
+        for z in 0..16 {
+            for x in 0..16 {
+                world
+                    .column_mut(x, z)
+                    .insert_material(0.0, 12.0, presets::GRANITE);
+            }
+        }
+        // Carve a circular vertical chamber in the chunk interior.
+        for z in 4..=12 {
+            for x in 4..=12 {
+                let dx = x - 8;
+                let dz = z - 8;
+                if dx * dx + dz * dz <= 10 {
+                    let _ = world.column_mut(x, z).carve_range(2.0, 9.0);
+                }
+            }
+        }
+
+        let raw = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth(),
+        );
+        let faired = extract_chunk_mesh_buffer_with_config(
+            &world,
+            ChunkCoord::new(0, 0),
+            MeshingConfig::smooth().with_surface_smoothing(2),
+        );
+
+        assert_eq!(raw.vertices.len(), faired.vertices.len());
+        assert_eq!(raw.indices.len(), faired.indices.len());
+
+        // Interior carved cave vertices should relax off the integer Manhattan grid.
+        let moved_interior = faired.vertices.iter().any(|v| {
+            v.position[0] > 3.0
+                && v.position[0] < 13.0
+                && v.position[2] > 3.0
+                && v.position[2] < 13.0
+                && v.position[1] > 2.5
+                && v.position[1] < 8.5
+                && (v.position[0].fract().abs() > 0.05 || v.position[2].fract().abs() > 0.05)
+        });
+        assert!(
+            moved_interior,
+            "expected Taubin surface fairing to round interior staircase cave walls"
+        );
+
+        // Chunk border and y=0 bedrock vertices must stay strictly pinned.
+        for (rv, fv) in raw.vertices.iter().zip(&faired.vertices) {
+            let on_border = rv.position[0] <= 1e-3
+                || rv.position[0] >= 16.0 - 1e-3
+                || rv.position[2] <= 1e-3
+                || rv.position[2] >= 16.0 - 1e-3
+                || rv.position[1] <= 1e-3;
+            if on_border {
+                assert_eq!(
+                    rv.position, fv.position,
+                    "chunk border / bedrock vertex must stay pinned during fairing"
+                );
+            }
+            let nlen = (fv.normal[0] * fv.normal[0]
+                + fv.normal[1] * fv.normal[1]
+                + fv.normal[2] * fv.normal[2])
+                .sqrt();
+            assert!(
+                (nlen - 1.0).abs() < 1e-3,
+                "faired normal must remain unit length, got {nlen}"
             );
         }
     }
