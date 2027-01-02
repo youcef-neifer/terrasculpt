@@ -24,8 +24,9 @@ extern "C" {
 #define TS_MATERIAL_BEDROCK   ((uint16_t)5)
 
 /* Mesh extraction modes for TsMeshingConfig::mode. */
-#define TS_MESH_MODE_STEPPED  ((uint8_t)0)
-#define TS_MESH_MODE_SMOOTH   ((uint8_t)1)
+#define TS_MESH_MODE_STEPPED       ((uint8_t)0)
+#define TS_MESH_MODE_SMOOTH        ((uint8_t)1)
+#define TS_MESH_MODE_SURFACE_NETS  ((uint8_t)2)
 
 /* Opaque handles. */
 typedef struct TsWorld TsWorld;
@@ -146,6 +147,7 @@ bool terrasculpt_world_raycast(
 
 /* Chunk surface mesh extraction */
 TsMeshingConfig terrasculpt_meshing_config_smooth(void);
+TsMeshingConfig terrasculpt_meshing_config_surface_nets(void);
 
 TsMeshBuffer *terrasculpt_world_extract_chunk_mesh(
     const TsWorld *world,

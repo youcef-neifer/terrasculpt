@@ -21,11 +21,11 @@ Work is delivered iteratively through small, focused GitHub issues and pull requ
 
 *Goal: Eliminate 2.5D XZ grid-staircase topology on curved cave portals, circular sinkholes, and steep diagonal rims—matching 3D voxel smoothness while keeping 2.5D interval-stack memory (10–50× smaller than dense 3D voxel grids) and full geotechnical physics.*
 
-- [ ] **1.1 — Continuous 3D SDF Evaluator (`sdf.rs`)**: Pure-function signed distance evaluator over `TerrainWorld` 2.5D interval stacks (vertical signed distance to interval roofs/floors + smooth horizontal blending across neighbor columns) with zero persistent 3D voxel storage.
-- [ ] **1.2 — Transient Chunk SDF Scratch Grid (`ChunkSdfGrid`)**: Temporary padded `(N+3) × H × (N+3)` scratch slice allocated only during chunk meshing, auto-bounded to the chunk's active `[min_y..max_y]` elevation band.
-- [ ] **1.3 — Surface Nets Isosurface Extractor (`MeshExtractionMode::SurfaceNets`)**: One vertex per sign-changing 3D cell at the weighted centroid of edge zero-crossings, watertight curvature-aligned quads, analytical `∇SDF` vertex normals, and projected strata material blend weights.
-- [ ] **1.4 — Seamless Cross-Chunk Stitching & LOD**: Single-owner boundary quads + padded halo sampling for crack-free chunk borders and power-of-two LOD stepping.
-- [ ] **1.5 — Showcase, CPU PNG Renderer & FFI Integration**: Wire `SurfaceNets` into `showcase.rs`, `render_png.rs`, and `terrasculpt-ffi`, and refresh `README.md` showcase renders.
+- [x] **1.1 — Continuous 3D SDF Evaluator (`sdf.rs`)**: Pure-function signed distance evaluator over `TerrainWorld` 2.5D interval stacks (vertical signed distance to interval roofs/floors + smooth horizontal blending across neighbor columns) with zero persistent 3D voxel storage.
+- [x] **1.2 — Transient Chunk SDF Scratch Grid (`ChunkSdfGrid`)**: Temporary padded `(N+3) × H × (N+3)` scratch slice allocated only during chunk meshing, auto-bounded to the chunk's active `[min_y..max_y]` elevation band.
+- [x] **1.3 — Surface Nets Isosurface Extractor (`MeshExtractionMode::SurfaceNets`)**: One vertex per sign-changing 3D cell at the weighted centroid of edge zero-crossings, watertight curvature-aligned quads, analytical `∇SDF` vertex normals, and projected strata material blend weights.
+- [x] **1.4 — Seamless Cross-Chunk Stitching & LOD**: Single-owner boundary quads + padded halo sampling for crack-free chunk borders and power-of-two LOD stepping.
+- [x] **1.5 — Showcase, CPU PNG Renderer & FFI Integration**: Wire `SurfaceNets` into `showcase.rs`, `render_png.rs`, and `terrasculpt-ffi`, and refresh `README.md` showcase renders.
 
 ---
 

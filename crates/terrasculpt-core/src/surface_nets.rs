@@ -71,6 +71,8 @@ struct SnVertex {
     position: [f32; 3],
     normal: [f32; 3],
     material: MaterialId,
+    blend_material: MaterialId,
+    blend_weight: f32,
 }
 
 /// Extracts a smooth 3D Surface Nets isosurface mesh for `coord` at `lod` using
@@ -163,13 +165,16 @@ pub fn extract_chunk_surface_nets_with_scratch<S: MeshSink + ?Sized>(
                 let wz = origin.z + (cz as f32 + lz) * vs;
 
                 let normal = trilinear_cell_gradient(scratch, cx, cy, cz, lx, ly, lz);
-                let material = sample_sdf_material(world, wx, wy, wz).unwrap_or(presets::GRANITE);
+                let (material, blend_material, blend_weight) =
+                    sample_smooth_surface_material(world, wx, wy, wz);
 
                 if let Ok(vid) = u32::try_from(verts.len()) {
                     verts.push(SnVertex {
                         position: [wx, wy, wz],
                         normal,
                         material,
+                        blend_material,
+                        blend_weight,
                     });
                     cell_to_vert[col_base + cy] = vid;
                 }
@@ -312,12 +317,135 @@ fn emit_sn_quad<S: MeshSink + ?Sized>(ids: [u32; 4], flip: bool, verts: &[SnVert
     let mut blend_materials = [quad_mat; 4];
     let mut blend_weights = [0.0_f32; 4];
     for i in 0..4 {
-        if v[i].material != quad_mat {
+        if v[i].material == quad_mat {
+            blend_materials[i] = v[i].blend_material;
+            blend_weights[i] = v[i].blend_weight;
+        } else if v[i].blend_material == quad_mat {
+            blend_materials[i] = v[i].material;
+            blend_weights[i] = (1.0 - v[i].blend_weight).clamp(0.0, 1.0);
+        } else {
             blend_materials[i] = v[i].material;
             blend_weights[i] = 1.0;
         }
     }
     sink.push_blended_quad(positions, normals, quad_mat, blend_materials, blend_weights);
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn sample_smooth_surface_material(
+    world: &TerrainWorld,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+) -> (MaterialId, MaterialId, f32) {
+    let cs = world.cell_size();
+    let fx = wx / cs - 0.5;
+    let fz = wz / cs - 0.5;
+    let x0 = fx.floor() as i32;
+    let z0 = fz.floor() as i32;
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+
+    let corners = [
+        (x0, z0, (1.0 - tx) * (1.0 - tz)),
+        (x0 + 1, z0, tx * (1.0 - tz)),
+        (x0, z0 + 1, (1.0 - tx) * tz),
+        (x0 + 1, z0 + 1, tx * tz),
+    ];
+
+    // Accumulate weighted material contributions across the 4 surrounding columns,
+    // including smooth vertical seam blending near internal stratum boundaries.
+    let seam_half = (0.35 * cs).max(0.05);
+    let mut accum: [(MaterialId, f32); 8] = [(presets::GRANITE, 0.0); 8];
+    let mut count = 0usize;
+    let mut add_weight = |mat: MaterialId, w: f32| {
+        if w <= 1e-5 {
+            return;
+        }
+        for slot in &mut accum[..count] {
+            if slot.0 == mat {
+                slot.1 += w;
+                return;
+            }
+        }
+        if count < accum.len() {
+            accum[count] = (mat, w);
+            count += 1;
+        }
+    };
+
+    for (gx, gz, bw) in corners {
+        let Some(stack) = world.column(gx, gz) else {
+            continue;
+        };
+        if stack.is_empty() {
+            continue;
+        }
+        let intervals = stack.intervals();
+        // Find the interval containing `wy` or vertically closest to `wy`.
+        let mut best_idx = 0usize;
+        let mut best_dist = f32::INFINITY;
+        for (idx, iv) in intervals.iter().enumerate() {
+            if wy >= iv.y_min && wy <= iv.y_max {
+                best_idx = idx;
+                best_dist = 0.0;
+                break;
+            }
+            let dist = (iv.y_min - wy).max(wy - iv.y_max);
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = idx;
+            }
+        }
+        // Weight down columns whose surface is far away vertically so cliff rims
+        // don't pull deep pit-floor materials onto upper cliff faces.
+        let vert_atten = 1.0 / (1.0 + (best_dist / cs) * (best_dist / cs));
+        let col_w = bw * vert_atten;
+        let iv = intervals[best_idx];
+
+        // Smoothly blend across touching vertical stratum seams within `seam_half`.
+        if best_idx + 1 < intervals.len()
+            && (intervals[best_idx + 1].y_min - iv.y_max).abs() <= 1e-3
+            && (iv.y_max - wy).abs() < seam_half
+        {
+            let t = ((wy - (iv.y_max - seam_half)) / (2.0 * seam_half)).clamp(0.0, 1.0);
+            add_weight(iv.material, col_w * (1.0 - t));
+            add_weight(intervals[best_idx + 1].material, col_w * t);
+        } else if best_idx > 0
+            && (iv.y_min - intervals[best_idx - 1].y_max).abs() <= 1e-3
+            && (wy - iv.y_min).abs() < seam_half
+        {
+            let t = ((wy - (iv.y_min - seam_half)) / (2.0 * seam_half)).clamp(0.0, 1.0);
+            add_weight(intervals[best_idx - 1].material, col_w * (1.0 - t));
+            add_weight(iv.material, col_w * t);
+        } else {
+            add_weight(iv.material, col_w);
+        }
+    }
+
+    if count == 0 {
+        let fallback = sample_sdf_material(world, wx, wy, wz).unwrap_or(presets::GRANITE);
+        return (fallback, fallback, 0.0);
+    }
+
+    // Pick top 2 materials by accumulated weight.
+    let mut top1 = (accum[0].0, accum[0].1);
+    let mut top2 = (accum[0].0, 0.0_f32);
+    for &(mat, w) in &accum[1..count] {
+        if w > top1.1 {
+            top2 = top1;
+            top1 = (mat, w);
+        } else if w > top2.1 {
+            top2 = (mat, w);
+        }
+    }
+
+    let total = top1.1 + top2.1;
+    if top2.1 > 1e-4 && total > 1e-5 && top2.0 != top1.0 {
+        (top1.0, top2.0, (top2.1 / total).clamp(0.0, 0.5))
+    } else {
+        (top1.0, top1.0, 0.0)
+    }
 }
 
 #[inline]

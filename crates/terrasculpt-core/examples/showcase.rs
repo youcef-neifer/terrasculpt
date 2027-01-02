@@ -18,8 +18,7 @@ use std::path::{Path, PathBuf};
 
 use terrasculpt_core::{
     CarveCapsule, CarveSphere, ChunkCoord, CollapseConfig, DigBrush, Falloff, MaterialRegistry,
-    MeshBuffer, MeshingConfig, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture,
-    extract_chunk_mesh_buffer_with_config, fair_mesh_buffer, fbm_2d, presets,
+    MeshBuffer, RaiseBrush, SlumpConfig, TerrainWorld, Vec3, WaterTableMoisture, fbm_2d, presets,
     step_mechanics_with_moisture,
 };
 
@@ -251,18 +250,18 @@ fn extract_all_chunks(world: &TerrainWorld) -> MeshBuffer {
     let mut coords: Vec<ChunkCoord> = world.chunks().map(|(c, _)| c).collect();
     coords.sort_unstable();
 
-    let config = MeshingConfig::smooth();
+    let mut scratch = terrasculpt_core::ChunkSdfGrid::new();
+    let sdf_config = terrasculpt_core::SdfConfig::default();
     for coord in coords {
-        let part = extract_chunk_mesh_buffer_with_config(world, coord, config);
-        let Ok(base) = u32::try_from(combined.vertices.len()) else {
-            break;
-        };
-        combined.vertices.extend_from_slice(&part.vertices);
-        combined
-            .indices
-            .extend(part.indices.iter().map(|&idx| base + idx));
+        terrasculpt_core::extract_chunk_surface_nets_with_scratch(
+            world,
+            coord,
+            0,
+            sdf_config,
+            &mut scratch,
+            &mut combined,
+        );
     }
-    fair_mesh_buffer(&mut combined, ([0.0, 32.0], [0.0, 32.0]), 3);
     combined
 }
 
