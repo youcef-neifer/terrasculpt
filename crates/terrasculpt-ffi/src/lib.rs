@@ -22,6 +22,9 @@ pub const TS_MESH_MODE_STEPPED: u8 = 0;
 /// Smooth organic mesh extraction mode (`TsMeshingConfig::mode`).
 pub const TS_MESH_MODE_SMOOTH: u8 = 1;
 
+/// On-the-fly 3D Surface Nets isosurface extraction mode (`TsMeshingConfig::mode`).
+pub const TS_MESH_MODE_SURFACE_NETS: u8 = 2;
+
 /// Opaque handle owning a [`TerrainWorld`].
 pub struct TsWorld {
     inner: TerrainWorld,
@@ -99,15 +102,15 @@ pub struct TsMeshingConfig {
 
 impl From<TsMeshingConfig> for MeshingConfig {
     fn from(cfg: TsMeshingConfig) -> Self {
-        let base = if cfg.mode == TS_MESH_MODE_SMOOTH {
-            Self::smooth()
-        } else {
-            Self::stepped()
+        let base = match cfg.mode {
+            TS_MESH_MODE_SMOOTH => Self::smooth(),
+            TS_MESH_MODE_SURFACE_NETS => Self::surface_nets(),
+            _ => Self::stepped(),
         };
         Self {
             mode: match cfg.mode {
                 TS_MESH_MODE_SMOOTH => MeshExtractionMode::Smooth,
-                2 => MeshExtractionMode::SurfaceNets,
+                TS_MESH_MODE_SURFACE_NETS => MeshExtractionMode::SurfaceNets,
                 _ => MeshExtractionMode::Stepped,
             },
             stitch_threshold: cfg.stitch_threshold,
@@ -126,7 +129,7 @@ impl From<MeshingConfig> for TsMeshingConfig {
             mode: match cfg.mode {
                 MeshExtractionMode::Stepped => TS_MESH_MODE_STEPPED,
                 MeshExtractionMode::Smooth => TS_MESH_MODE_SMOOTH,
-                MeshExtractionMode::SurfaceNets => 2,
+                MeshExtractionMode::SurfaceNets => TS_MESH_MODE_SURFACE_NETS,
             },
             lod: cfg.lod,
             surface_smoothing: cfg.surface_smoothing,
@@ -496,6 +499,12 @@ pub unsafe extern "C" fn terrasculpt_world_raycast(
 #[unsafe(no_mangle)]
 pub extern "C" fn terrasculpt_meshing_config_smooth() -> TsMeshingConfig {
     MeshingConfig::smooth().into()
+}
+
+/// Returns the default on-the-fly 3D Surface Nets [`TsMeshingConfig`] preset.
+#[unsafe(no_mangle)]
+pub extern "C" fn terrasculpt_meshing_config_surface_nets() -> TsMeshingConfig {
+    MeshingConfig::surface_nets().into()
 }
 
 /// Extracts the exposed surface mesh for chunk `(chunk_x, chunk_z)` using the

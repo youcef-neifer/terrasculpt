@@ -87,10 +87,17 @@ int main() {
     assert(wet_report.collapsed_intervals > 0);
     assert(wet_report.collapsed_volume > 0.0f);
 
+    const auto sn_cfg = terrasculpt::surface_nets_meshing_config();
+    assert(sn_cfg.mode == TS_MESH_MODE_SURFACE_NETS);
+    const auto sn_mesh = world.extract_chunk_mesh(0, 0, sn_cfg);
+    assert(!sn_mesh.empty());
+    assert(sn_mesh.index_count() % 3 == 0);
+
     std::cout << "TerraSculpt C++ smoke test passed: "
               << mesh.vertex_count() << " smooth verts ("
               << (mesh.index_count() / 3) << " tris at LOD0, "
               << (lod1_mesh.index_count() / 3) << " tris at LOD1), "
+              << (sn_mesh.index_count() / 3) << " SurfaceNets tris, "
               << wet_report.collapsed_intervals << " wet clay collapses.\n";
     return 0;
 }

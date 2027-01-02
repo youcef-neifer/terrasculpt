@@ -36,6 +36,10 @@ using WaterTableConfig = TsWaterTableConfig;
     return terrasculpt_meshing_config_smooth();
 }
 
+[[nodiscard]] inline MeshingConfig surface_nets_meshing_config() noexcept {
+    return terrasculpt_meshing_config_surface_nets();
+}
+
 /// RAII wrapper owning an extracted chunk mesh buffer.
 class MeshBuffer {
 public:
